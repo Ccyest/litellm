@@ -137,6 +137,7 @@ from litellm.types.mcp import MCPAuth, MCPCredentials
 from litellm.types.mcp_server.mcp_server_manager import MCPServer, MCPTokenEndpointAuthMethod
 
 if TYPE_CHECKING:
+    from litellm.caching.redis_cache import RedisCache
     from litellm.proxy._types import LiteLLM_MCPServerTable
     from litellm.proxy.mcp_server.db import OAuthCredentialPayload
 
@@ -533,6 +534,8 @@ _OAUTH_STATE_COOKIE_PREFIX: Final = "mcp_oauth_state_"
 _OAUTH_STATE_COOKIE_TTL_SECONDS: Final = 600
 _OAUTH_STATE_HANDLE_BYTES: Final = 32
 _BROWSER_COOKIE_BYTES: Final = 4096
+_OAUTH_STATE_REDIS_KEY_PREFIX: Final = "mcp_oauth_state:"
+_OAUTH_STATE_REDIS_COOKIE_PREFIX: Final = "redis:"
 
 
 def _oauth_state_cookie_name(relay_state: str) -> str:
@@ -607,6 +610,48 @@ def _browser_drops_cookie(request: Request, relay_state: str, encoded_state: str
     return len(name) + len(value) > _BROWSER_COOKIE_BYTES
 
 
+def _oauth_state_redis_cache() -> "RedisCache | None":
+    from litellm.proxy.proxy_server import redis_usage_cache  # noqa: PLC0415  # circular import at module load
+
+    return redis_usage_cache
+
+
+async def _stash_oauth_state_in_redis(relay_state: str, encoded_state: str) -> str | None:
+    redis_cache: Final = _oauth_state_redis_cache()
+    if redis_cache is None:
+        return None
+    browser_nonce: Final = secrets.token_urlsafe(_OAUTH_STATE_HANDLE_BYTES)
+    try:
+        written: Final = await redis_cache.async_set_cache(
+            key=f"{_OAUTH_STATE_REDIS_KEY_PREFIX}{relay_state}:{browser_nonce}",
+            value=encoded_state,
+            ttl=_OAUTH_STATE_COOKIE_TTL_SECONDS,
+        )
+    except Exception as e:  # noqa: BLE001  # fall back to the stateless cookie if Redis is unreachable
+        verbose_logger.warning("mcp oauth state: redis write failed, falling back to cookie: %s", e)
+        return None
+    if not written:
+        verbose_logger.warning("mcp oauth state: redis write returned no confirmation, falling back to cookie")
+        return None
+    return f"{_OAUTH_STATE_REDIS_COOKIE_PREFIX}{browser_nonce}"
+
+
+async def _store_oauth_state(
+    request: Request,
+    relay_state: str,
+    scope_choices: tuple[str | None, ...],
+    seal_state: Callable[[str | None], str],
+) -> tuple[str | None, str]:
+    widest_scope: Final = scope_choices[0]
+    widest_state: Final = seal_state(widest_scope)
+    if _fits_in_browser_cookie(request, relay_state, widest_state):
+        return widest_scope, widest_state
+    redis_cookie: Final = await _stash_oauth_state_in_redis(relay_state, widest_state)
+    if redis_cookie is not None:
+        return widest_scope, redis_cookie
+    return _widest_scope_whose_state_fits_a_cookie(request, relay_state, scope_choices, seal_state)
+
+
 def _resolve_encoded_oauth_state(request: Request, state: str) -> str:
     """Return the encrypted OAuth session for a ``/callback`` request.
 
@@ -618,6 +663,32 @@ def _resolve_encoded_oauth_state(request: Request, state: str) -> str:
     """
     cookie_value: Final = request.cookies.get(_oauth_state_cookie_name(state))
     return cookie_value if cookie_value else state
+
+
+async def _load_encoded_oauth_state(request: Request, state: str) -> str:
+    cookie_value: Final = request.cookies.get(_oauth_state_cookie_name(state))
+    if cookie_value and cookie_value.startswith(_OAUTH_STATE_REDIS_COOKIE_PREFIX):
+        cookie_nonce: Final = cookie_value.removeprefix(_OAUTH_STATE_REDIS_COOKIE_PREFIX)
+        redis_cache: Final = _oauth_state_redis_cache()
+        if redis_cache is None:
+            return state
+        redis_key: Final = f"{_OAUTH_STATE_REDIS_KEY_PREFIX}{state}:{cookie_nonce}"
+        try:
+            stored: Final = await redis_cache.async_get_cache(key=redis_key)
+            if isinstance(stored, str) and stored:
+                deleted: Final = await redis_cache.async_delete_cache(key=redis_key)
+                if deleted:
+                    return stored
+        except Exception as e:  # noqa: BLE001  # Redis fault rejects callback cleanly rather than 500
+            verbose_logger.warning("mcp oauth state: redis read failed, rejecting callback: %s", e)
+        return state
+    return _resolve_encoded_oauth_state(request, state)
+
+
+def _clear_oauth_state_cookie_unless_retryable(response: Response, request: Request, state: str) -> None:
+    cookie_value: Final = request.cookies.get(_oauth_state_cookie_name(state), "")
+    if not cookie_value.startswith(_OAUTH_STATE_REDIS_COOKIE_PREFIX):
+        _clear_oauth_state_cookie(response, request, state)
 
 
 def _clear_oauth_state_cookie(response: Response, request: Request, state: str) -> None:
@@ -1310,7 +1381,7 @@ async def authorize_with_server(
         authorization_response_iss_parameter_supported=resolved_server.authorization_response_iss_parameter_supported,
     )
     relay_state: Final = secrets.token_urlsafe(_OAUTH_STATE_HANDLE_BYTES)
-    selected_scope, encoded_state = _widest_scope_whose_state_fits_a_cookie(
+    selected_scope, cookie_value = await _store_oauth_state(
         request,
         relay_state,
         scope_choices,
@@ -1323,7 +1394,7 @@ async def authorize_with_server(
             resolved_server.server_id,
             _BROWSER_COOKIE_BYTES,
         )
-    _refuse_a_cookie_the_browser_drops(request, relay_state, encoded_state, resolved_server.server_id)
+    _refuse_a_cookie_the_browser_drops(request, relay_state, cookie_value, resolved_server.server_id)
 
     params: Final = {
         "client_id": resolved_server.client_id or cimd_client_id or client_id,
@@ -1348,7 +1419,7 @@ async def authorize_with_server(
     response: Final = RedirectResponse(
         build_upstream_authorize_url(resolved_server.effective_authorization_url, params)
     )
-    _set_oauth_state_cookie(response, request, relay_state, encoded_state)
+    _set_oauth_state_cookie(response, request, relay_state, cookie_value)
     return response
 
 
@@ -2881,7 +2952,7 @@ async def callback(
     error: str | None = None,
     error_description: str | None = None,
     error_uri: str | None = None,
-):
+) -> Response:
     """OAuth 2.0 authorization response handler for MCP loopback clients.
 
     Accepts either:
@@ -2905,7 +2976,7 @@ async def callback(
             error_description,
         )
         if state:
-            encoded_state = _resolve_encoded_oauth_state(request, state)
+            encoded_state = await _load_encoded_oauth_state(request, state)  # rebind-ok: per-branch binding
             try:
                 state_data = decode_state_hash(encoded_state)
                 error_issuer_state: Final = TypeAdapter(dict[str, object]).validate_python(state_data)
@@ -2923,7 +2994,7 @@ async def callback(
                 # error inline rather than forwarding it to an attacker-controlled
                 # URL, and drop the one-time cookie we can no longer consume.
                 response = _render_oauth_error_html(error, error_description)
-                _clear_oauth_state_cookie(response, request, state)
+                _clear_oauth_state_cookie_unless_retryable(response, request, state)
                 return response
 
             params: dict[str, str] = {"error": error}
@@ -2952,7 +3023,7 @@ async def callback(
 
     # 3. Successful authorization response.
     try:
-        encoded_state = _resolve_encoded_oauth_state(request, state)
+        encoded_state = await _load_encoded_oauth_state(request, state)  # rebind-ok: per-branch binding
         state_data = decode_state_hash(encoded_state)
         original_state = state_data["original_state"]
 
@@ -3043,7 +3114,7 @@ async def callback(
         raise
     except Exception:
         response = HTMLResponse("<html><body>Authentication incomplete. You can close this window.</body></html>")
-        _clear_oauth_state_cookie(response, request, state)
+        _clear_oauth_state_cookie_unless_retryable(response, request, state)
         return response
 
 
