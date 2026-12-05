@@ -15,8 +15,10 @@ use crate::{
 /// CA moved back to `sslrootcert`. quaint verifies chain and hostname under any `sslaccept` but
 /// `accept_invalid_certs`, which libpq does only in `verify-full`, so that is the mode a verifying url
 /// gets unless it disables TLS. Without verification the CA is dropped and `sslmode` is kept as written.
-/// A url that carries `sslkey` already speaks libpq's client certificate dialect and keeps its TLS keys.
-/// A host `urlsplit` refuses is refused, since libpq would echo the whole url, password included.
+/// A libpq `sslrootcert` under a mode that does not verify gets `verify-full` too, since the rewrite for
+/// quaint makes quaint check chain and hostname for it. A url that carries `sslkey` already speaks libpq's
+/// client certificate dialect and keeps its TLS keys. A host `urlsplit` refuses is refused, since libpq
+/// would echo the whole url, password included.
 pub fn connect_options(url: &str) -> Result<ConnectOptions, InvalidIpv6Url> {
     let parts = DatabaseUrl::parse(url);
     parts.check_host()?;
@@ -95,23 +97,35 @@ impl fmt::Display for ConnectOptions {
 
 fn libpq_tls(pairs: Vec<(Key, String)>, sslaccept: Option<&str>) -> Vec<(Key, String)> {
     let has = |wanted: Key| pairs.iter().any(|(key, _)| *key == wanted);
-    if !has(Key::Sslcert) || has(Key::Sslkey) {
+    if has(Key::Sslkey) {
         return pairs;
     }
     let sslmode = pairs
         .iter()
         .find(|(key, _)| *key == Key::Sslmode)
         .map(|(_, value)| value.clone());
+    let mode: Option<SslModeText> = sslmode.as_deref().and_then(|mode| mode.parse().ok());
+    let accepts_any = sslaccept.map(str::parse) == Some(Ok(SslAccept::AcceptInvalidCerts));
+    if !has(Key::Sslcert) {
+        let settled = accepts_any
+            || matches!(
+                mode,
+                Some(SslModeText::VerifyCa | SslModeText::VerifyFull | SslModeText::Disable)
+            );
+        if !has(Key::Sslrootcert) || settled {
+            return pairs;
+        }
+        return pairs
+            .into_iter()
+            .filter(|(key, _)| *key != Key::Sslmode)
+            .chain([verify_full()])
+            .collect();
+    }
     let rest = pairs
         .iter()
         .filter(|(key, _)| !matches!(key, Key::Sslcert | Key::Sslmode))
         .cloned();
-    let accepts_any =
-        sslaccept.is_none_or(|accept| accept.parse() == Ok(SslAccept::AcceptInvalidCerts));
-    let disabled = sslmode
-        .as_deref()
-        .is_some_and(|mode| mode.parse() == Ok(SslModeText::Disable));
-    if accepts_any || disabled {
+    if sslaccept.is_none() || accepts_any || mode == Some(SslModeText::Disable) {
         return rest
             .chain(sslmode.map(|mode| (Key::Sslmode, mode)))
             .collect();
@@ -120,12 +134,14 @@ fn libpq_tls(pairs: Vec<(Key, String)>, sslaccept: Option<&str>) -> Vec<(Key, St
         .iter()
         .filter(|(key, _)| *key == Key::Sslcert && !has(Key::Sslrootcert))
         .map(|(_, path)| (Key::Sslrootcert, path.clone()));
-    rest.chain(root_certs)
-        .chain([(
-            Key::Sslmode,
-            <&str>::from(SslModeText::VerifyFull).to_owned(),
-        )])
-        .collect()
+    rest.chain(root_certs).chain([verify_full()]).collect()
+}
+
+fn verify_full() -> (Key, String) {
+    (
+        Key::Sslmode,
+        <&str>::from(SslModeText::VerifyFull).to_owned(),
+    )
 }
 
 fn canonical_head(head: &str) -> String {
@@ -228,6 +244,22 @@ mod tests {
         "postgres://u@writer/db?connect_timeout=3"
     )]
     #[case::an_empty_query_is_left_alone("postgresql://writer/db?", "postgresql://writer/db?")]
+    #[case::a_libpq_root_cert_verifies_what_quaint_verifies(
+        "postgresql://writer/db?sslmode=require&sslrootcert=/ca.pem",
+        "postgresql://writer/db?sslrootcert=%2Fca.pem&sslmode=verify-full"
+    )]
+    #[case::a_libpq_root_cert_alone_verifies(
+        "postgresql://writer/db?sslrootcert=/ca.pem",
+        "postgresql://writer/db?sslrootcert=%2Fca.pem&sslmode=verify-full"
+    )]
+    #[case::a_libpq_verify_ca_stays_chain_only(
+        "postgresql://writer/db?sslmode=verify-ca&sslrootcert=/ca.pem",
+        "postgresql://writer/db?sslmode=verify-ca&sslrootcert=%2Fca.pem"
+    )]
+    #[case::a_libpq_root_cert_under_accept_invalid_certs_is_left_alone(
+        "postgresql://writer/db?sslmode=require&sslrootcert=/ca.pem&sslaccept=accept_invalid_certs",
+        "postgresql://writer/db?sslmode=require&sslrootcert=%2Fca.pem"
+    )]
     #[case::a_client_certificate_url_is_left_to_libpq(
         "postgresql://writer/db?sslmode=verify-full&sslrootcert=/ca.pem&sslcert=/client.crt&sslkey=/client.key",
         "postgresql://writer/db?sslmode=verify-full&sslrootcert=%2Fca.pem&sslcert=%2Fclient.crt&sslkey=%2Fclient.key"
