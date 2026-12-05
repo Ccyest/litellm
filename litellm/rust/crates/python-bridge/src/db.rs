@@ -100,7 +100,7 @@ pub(crate) fn libpq_url(url: &str) -> PyResult<String> {
         .map_err(|error| PyValueError::new_err(error.to_string()))
 }
 
-/// The Rust pool's endpoint for the url Prisma connects with.
+/// The Rust pool's endpoint for the database url the Python host assembled, in the operator's spelling.
 #[pyclass(frozen, name = "DatabaseEndpoint")]
 pub(crate) struct DatabaseEndpoint(ConnectOptions);
 

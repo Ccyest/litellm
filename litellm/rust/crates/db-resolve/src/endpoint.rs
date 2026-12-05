@@ -1,6 +1,6 @@
 use std::iter;
 
-use litellm_db::{ClientIdentity, ConnectOptions, PoolLimits, SslMode};
+use litellm_db::{ClientIdentity, ConnectOptions, PoolLimits};
 use litellm_python_compat::number;
 
 use crate::{
@@ -76,20 +76,12 @@ pub(crate) fn endpoint(
         })?,
         (false, None) => DEFAULT_STATEMENT_CACHE_SIZE,
     };
-    let uses_tls = ssl_mode != SslMode::Disable;
-    let ssl_client = client_identity.filter(|_| uses_tls);
-    let pins_identity = query.get(Key::Sslidentity).is_some();
-    let unsent_identity = (pins_identity && uses_tls && ssl_client.is_none()).then(|| Ignored {
-        setting: format!("{} ?{}", location.source, Key::Sslidentity),
-        consequence: "the native pool sends no client certificate, so a server that requires one refuses its connections",
-    });
     let ignored = unsent
         .into_iter()
         .map(|token| Ignored {
             setting: format!("{} {} {token}", location.source, Key::Options),
             consequence: "only -c name=value settings can be sent at startup",
         })
-        .chain(unsent_identity)
         .collect();
     let endpoint = ConnectOptions {
         host: location.host.clone(),
@@ -103,7 +95,7 @@ pub(crate) fn endpoint(
         database: location.database.clone(),
         ssl_mode,
         ssl_root_cert,
-        ssl_client,
+        ssl_client: client_identity,
         application_name: Some(match query.get(Key::ApplicationName) {
             Some(name) if name != PRISMA_APPLICATION_NAME => name.to_owned(),
             _ => NATIVE_APPLICATION_NAME.to_owned(),

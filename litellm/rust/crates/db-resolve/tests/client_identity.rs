@@ -232,26 +232,6 @@ async fn an_identity_the_pool_cannot_send_is_refused_by_setting_name(#[case] bro
 }
 
 #[tokio::test]
-async fn an_identity_read_for_a_url_that_settles_without_tls_is_not_sent() {
-    let client = issued("client");
-    let bundle = Bundle::write(
-        vec![("client", key_chain(&client, vec![certificate(&client)]))],
-        &password(),
-        EncryptionAlgorithm::PbeWithHmacSha256AndAes256,
-    );
-
-    let endpoint = read(&format!(
-        "sslmode=require&libpq_sslmode=disable&sslidentity={}&sslpassword={}",
-        bundle.path(),
-        password()
-    ))
-    .await
-    .unwrap();
-
-    assert_eq!(endpoint.ssl_client, None);
-}
-
-#[tokio::test]
 async fn the_gateway_sends_the_identity_its_database_urls_name() {
     let client = issued("client");
     let bundle = Bundle::write(
