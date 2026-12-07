@@ -212,7 +212,7 @@ async def test_cancelled_commit_restores_only_the_unwritten_chunks_and_propagate
 
 @pytest.mark.asyncio
 async def test_cancelled_leader_commit_requeues_the_unwritten_chunks_to_redis() -> None:
-    redis_cache: Final = MagicMock()
+    redis_buffer: Final = MagicMock()
     stored: Final[list[str]] = []  # mutable-ok: stands in for the Redis list
 
     async def rpush(key: str, values: tuple[str, ...]) -> int:
@@ -224,13 +224,13 @@ async def test_cancelled_leader_commit_requeues_the_unwritten_chunks_to_redis() 
         del stored[:count]
         return popped
 
-    redis_cache.async_rpush = AsyncMock(side_effect=rpush)
-    redis_cache.async_lpop = AsyncMock(side_effect=lpop)
+    redis_buffer.push = AsyncMock(side_effect=rpush)
+    redis_buffer.pop = AsyncMock(side_effect=lpop)
     pod_lock_manager: Final = MagicMock()
     pod_lock_manager.acquire_lock = AsyncMock(return_value=True)
     prisma_client: Final = MagicMock()
     prisma_client.db.execute_raw = AsyncMock(side_effect=(None, asyncio.CancelledError()))
-    buffer: Final = RequestErrorRedisBuffer(redis_cache=redis_cache, pod_lock_manager=pod_lock_manager)
+    buffer: Final = RequestErrorRedisBuffer(buffer=redis_buffer, pod_lock_manager=pod_lock_manager)
     accumulator: Final = RequestErrorAccumulator()
     accumulator.restore(
         {_key(api_key=f"hash-{index:05d}"): 1 for index in range(REQUEST_ERRORS_MAX_ROWS_PER_UPSERT + 1)}
@@ -246,7 +246,7 @@ async def test_cancelled_leader_commit_requeues_the_unwritten_chunks_to_redis() 
 
 @pytest.mark.asyncio
 async def test_cancelled_leader_commit_keeps_rows_in_memory_when_redis_refuses_them() -> None:
-    redis_cache: Final = MagicMock()
+    redis_buffer: Final = MagicMock()
     stored: Final[list[str]] = []  # mutable-ok: stands in for the Redis list
 
     async def rpush_once(key: str, values: tuple[str, ...]) -> int:
@@ -258,13 +258,13 @@ async def test_cancelled_leader_commit_keeps_rows_in_memory_when_redis_refuses_t
     async def lpop(key: str, count: int) -> list[str]:
         return list(stored)
 
-    redis_cache.async_rpush = AsyncMock(side_effect=rpush_once)
-    redis_cache.async_lpop = AsyncMock(side_effect=lpop)
+    redis_buffer.push = AsyncMock(side_effect=rpush_once)
+    redis_buffer.pop = AsyncMock(side_effect=lpop)
     pod_lock_manager: Final = MagicMock()
     pod_lock_manager.acquire_lock = AsyncMock(return_value=True)
     prisma_client: Final = MagicMock()
     prisma_client.db.execute_raw = AsyncMock(side_effect=asyncio.CancelledError())
-    buffer: Final = RequestErrorRedisBuffer(redis_cache=redis_cache, pod_lock_manager=pod_lock_manager)
+    buffer: Final = RequestErrorRedisBuffer(buffer=redis_buffer, pod_lock_manager=pod_lock_manager)
     accumulator: Final = RequestErrorAccumulator()
     accumulator.restore({_key(429): 2})
 
@@ -276,7 +276,7 @@ async def test_cancelled_leader_commit_keeps_rows_in_memory_when_redis_refuses_t
 
 @pytest.mark.asyncio
 async def test_cancelled_drain_puts_the_popped_entries_back_in_redis() -> None:
-    redis_cache: Final = MagicMock()
+    redis_buffer: Final = MagicMock()
     entry: Final = json.dumps([["2026-10-08", "hash-1", "team-a", "user-a", "gpt-4o", 429, 1]])
     stored: Final[list[str]] = [entry] * MAX_REDIS_BUFFER_DEQUEUE_COUNT  # mutable-ok: stands in for the Redis list
 
@@ -291,13 +291,13 @@ async def test_cancelled_drain_puts_the_popped_entries_back_in_redis() -> None:
         stored.extend(values)
         return len(stored)
 
-    redis_cache.async_lpop = AsyncMock(side_effect=lpop)
-    redis_cache.async_rpush = AsyncMock(side_effect=rpush)
+    redis_buffer.pop = AsyncMock(side_effect=lpop)
+    redis_buffer.push = AsyncMock(side_effect=rpush)
     pod_lock_manager: Final = MagicMock()
     pod_lock_manager.acquire_lock = AsyncMock(return_value=True)
     prisma_client: Final = MagicMock()
     prisma_client.db.execute_raw = AsyncMock()
-    buffer: Final = RequestErrorRedisBuffer(redis_cache=redis_cache, pod_lock_manager=pod_lock_manager)
+    buffer: Final = RequestErrorRedisBuffer(buffer=redis_buffer, pod_lock_manager=pod_lock_manager)
     accumulator: Final = RequestErrorAccumulator()
 
     with pytest.raises(asyncio.CancelledError):
@@ -318,7 +318,7 @@ async def test_flush_skips_the_database_when_nothing_failed() -> None:
 
 @pytest.mark.asyncio
 async def test_redis_buffer_round_trips_and_leader_commits() -> None:
-    redis_cache: Final = MagicMock()
+    redis_buffer: Final = MagicMock()
     stored: Final[list[str]] = []  # mutable-ok: stands in for the Redis list
 
     async def rpush(key: str, values: tuple[str, ...]) -> int:
@@ -330,13 +330,13 @@ async def test_redis_buffer_round_trips_and_leader_commits() -> None:
         del stored[:count]
         return popped
 
-    redis_cache.async_rpush = AsyncMock(side_effect=rpush)
-    redis_cache.async_lpop = AsyncMock(side_effect=lpop)
+    redis_buffer.push = AsyncMock(side_effect=rpush)
+    redis_buffer.pop = AsyncMock(side_effect=lpop)
     pod_lock_manager: Final = MagicMock()
     pod_lock_manager.acquire_lock = AsyncMock(return_value=True)
     prisma_client: Final = MagicMock()
     prisma_client.db.execute_raw = AsyncMock()
-    buffer: Final = RequestErrorRedisBuffer(redis_cache=redis_cache, pod_lock_manager=pod_lock_manager)
+    buffer: Final = RequestErrorRedisBuffer(buffer=redis_buffer, pod_lock_manager=pod_lock_manager)
     accumulator: Final = RequestErrorAccumulator()
     accumulator.record(payload=_payload(), request_status="failure", date="2026-10-08", is_internal_call=False)
 
@@ -353,20 +353,20 @@ async def test_redis_buffer_round_trips_and_leader_commits() -> None:
 
 @pytest.mark.asyncio
 async def test_redis_buffer_follower_leaves_rows_in_redis() -> None:
-    redis_cache: Final = MagicMock()
-    redis_cache.async_rpush = AsyncMock()
-    redis_cache.async_lpop = AsyncMock()
+    redis_buffer: Final = MagicMock()
+    redis_buffer.push = AsyncMock()
+    redis_buffer.pop = AsyncMock()
     pod_lock_manager: Final = MagicMock()
     pod_lock_manager.acquire_lock = AsyncMock(return_value=False)
     prisma_client: Final = MagicMock()
     prisma_client.db.execute_raw = AsyncMock()
-    buffer: Final = RequestErrorRedisBuffer(redis_cache=redis_cache, pod_lock_manager=pod_lock_manager)
+    buffer: Final = RequestErrorRedisBuffer(buffer=redis_buffer, pod_lock_manager=pod_lock_manager)
     accumulator: Final = RequestErrorAccumulator()
     accumulator.record(payload=_payload(), request_status="failure", date="2026-10-08", is_internal_call=False)
 
     await flush_request_errors(prisma_client, accumulator, buffer)
 
-    redis_cache.async_rpush.assert_awaited_once()
-    redis_cache.async_lpop.assert_not_awaited()
+    redis_buffer.push.assert_awaited_once()
+    redis_buffer.pop.assert_not_awaited()
     prisma_client.db.execute_raw.assert_not_awaited()
     assert accumulator.drain() == {}

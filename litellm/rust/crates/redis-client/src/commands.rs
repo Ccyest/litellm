@@ -57,6 +57,9 @@ pub(crate) enum Plan {
     Reply(Value),
     /// Sent together; the reply is the first command's, failing if any failed.
     Commands(Vec<Cmd>),
+    /// Alone in one `MULTI`/`EXEC`, as a redis-py pipeline with `transaction=True`. Pipelined the
+    /// commands share the trip without the transaction, which no caller asks for.
+    Transaction(Vec<Cmd>),
     /// Alone through `invoke_async`, pipelined as `EVALSHA` resent once on `NOSCRIPT`.
     Script(ScriptCall),
     /// Alone the increment reads the `TTL` and sends `EXPIRE` only to a key without one, pipelined it
@@ -90,7 +93,7 @@ impl Plan {
     pub(crate) fn pipeline_commands(&self) -> Vec<Cmd> {
         match self {
             Self::Reply(_) => Vec::new(),
-            Self::Commands(commands) => commands.clone(),
+            Self::Commands(commands) | Self::Transaction(commands) => commands.clone(),
             Self::Script(call) => vec![call.script.evalsha(&call.keys, &call.args)],
             Self::KeepingTtl {
                 increment,
@@ -271,6 +274,72 @@ pub fn del(keys: &[&str]) -> Command<usize> {
             false => Plan::Commands(vec![redis::cmd("DEL").arg(keys).to_owned()]),
         },
         decode,
+    )
+}
+
+fn rpush_cmd(key: &str, values: &[String]) -> Cmd {
+    redis::cmd("RPUSH").arg(key).arg(values).to_owned()
+}
+
+/// `RedisCache.async_rpush`: one `RPUSH` of every value, answered with the list's length.
+pub fn rpush(key: &str, values: &[String]) -> Command<usize> {
+    let values = values.to_vec();
+    Command::new(
+        Operation::Command("RPUSH"),
+        vec![key.to_owned()],
+        false,
+        move |keys| Plan::Commands(vec![rpush_cmd(&single(keys), &values)]),
+        decode,
+    )
+}
+
+/// `RedisCache.async_rpush_and_trim`: `RPUSH`, then `LTRIM` to the newest `max_len` values, in one
+/// transaction. The answer is the list's length right after the push.
+pub fn rpush_and_trim(key: &str, values: &[String], max_len: usize) -> Command<usize> {
+    let values = values.to_vec();
+    let oldest_kept = i64::try_from(max_len).map_or(i64::MIN, |kept| -kept);
+    Command::new(
+        Operation::Command("RPUSH"),
+        vec![key.to_owned()],
+        false,
+        move |keys| {
+            let key = single(keys);
+            Plan::Transaction(vec![
+                rpush_cmd(&key, &values),
+                redis::cmd("LTRIM")
+                    .arg(&key)
+                    .arg(oldest_kept)
+                    .arg(-1)
+                    .to_owned(),
+            ])
+        },
+        decode,
+    )
+}
+
+/// `LPOP key`: the oldest value, none for an empty list.
+pub fn lpop(key: &str) -> Command<Option<Vec<u8>>> {
+    Command::new(
+        Operation::Command("LPOP"),
+        vec![key.to_owned()],
+        false,
+        |keys| Plan::Commands(vec![redis::cmd("LPOP").arg(single(keys)).to_owned()]),
+        decode,
+    )
+}
+
+/// `LPOP key count`: up to `count` values, oldest first, none for an empty list.
+pub fn lpop_count(key: &str, count: usize) -> Command<Vec<Vec<u8>>> {
+    Command::new(
+        Operation::Command("LPOP"),
+        vec![key.to_owned()],
+        false,
+        move |keys| {
+            Plan::Commands(vec![
+                redis::cmd("LPOP").arg(single(keys)).arg(count).to_owned(),
+            ])
+        },
+        |value| decode::<Option<Vec<Vec<u8>>>>(value).map(Option::unwrap_or_default),
     )
 }
 

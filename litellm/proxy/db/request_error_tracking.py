@@ -26,7 +26,6 @@ from pydantic import TypeAdapter
 
 from litellm._internal_context import with_service_target
 from litellm._logging import verbose_proxy_logger
-from litellm.caching import RedisCache
 from litellm.constants import (
     MAX_REDIS_BUFFER_DEQUEUE_COUNT,
     REDIS_REQUEST_ERRORS_BUFFER_KEY,
@@ -35,6 +34,7 @@ from litellm.constants import (
 )
 from litellm.proxy.db.db_span import db_span
 from litellm.proxy.db.db_transaction_queue.pod_lock_manager import PodLockManager
+from litellm.redis.stores.transaction_buffer import TransactionBufferStore
 from litellm.types.proxy.request_errors import RequestErrorKey, RequestErrorSnapshot
 
 if TYPE_CHECKING:
@@ -48,7 +48,6 @@ REQUEST_ERRORS_JOB_NAME: Final = "update_request_errors_job"
 
 _BufferedRow: TypeAlias = tuple[str, str, str, str, str, int, int]
 _BUFFERED_ROWS: Final = TypeAdapter(tuple[_BufferedRow, ...])
-_BUFFERED_ENTRIES: Final = TypeAdapter(tuple[str | bytes, ...])
 _NO_COUNTS: Final[RequestErrorSnapshot] = MappingProxyType({})
 
 
@@ -232,8 +231,8 @@ async def commit_request_errors_to_db(
 class RequestErrorRedisBuffer:
     """Folds every worker's snapshot through one Redis list so a single pod per interval writes the table."""
 
-    def __init__(self, *, redis_cache: RedisCache, pod_lock_manager: PodLockManager) -> None:
-        self._redis_cache: Final = redis_cache
+    def __init__(self, *, buffer: TransactionBufferStore, pod_lock_manager: PodLockManager) -> None:
+        self._buffer: Final = buffer
         self._pod_lock_manager: Final = pod_lock_manager
 
     @with_service_target(_REQUEST_ERROR_QUEUE_TARGET)
@@ -247,25 +246,18 @@ class RequestErrorRedisBuffer:
         await self._rpush((json.dumps(rows),))
 
     @with_service_target(_REQUEST_ERROR_QUEUE_TARGET)
-    async def _rpush(self, entries: tuple[str | bytes, ...]) -> None:
+    async def _rpush(self, entries: tuple[str, ...]) -> None:
         if not entries:
             return
-        await self._redis_cache.async_rpush(  # pyright: ignore[reportUnknownMemberType]  # redis cache span parameter is untyped
-            key=REDIS_REQUEST_ERRORS_BUFFER_KEY, values=entries
-        )
+        _ = await self._buffer.push(REDIS_REQUEST_ERRORS_BUFFER_KEY, entries)
 
     @with_service_target(_REQUEST_ERROR_QUEUE_TARGET)
-    async def _pop_batch(self) -> tuple[str | bytes, ...]:
-        popped: Final[object] = await self._redis_cache.async_lpop(  # pyright: ignore[reportUnknownMemberType]  # span parameter is untyped
-            key=REDIS_REQUEST_ERRORS_BUFFER_KEY, count=MAX_REDIS_BUFFER_DEQUEUE_COUNT
-        )
-        if not popped:
-            return ()
-        return _BUFFERED_ENTRIES.validate_python(popped if isinstance(popped, list) else (popped,))
+    async def _pop_batch(self) -> tuple[str, ...]:
+        return tuple(await self._buffer.pop(REDIS_REQUEST_ERRORS_BUFFER_KEY, MAX_REDIS_BUFFER_DEQUEUE_COUNT))
 
     async def pop(self) -> RequestErrorSnapshot:
         """Drains the Redis list; a cancellation mid-drain puts the popped entries back before propagating."""
-        entries: Final[list[str | bytes]] = []  # mutable-ok: bounded drain, folded once per call
+        entries: Final[list[str]] = []  # mutable-ok: bounded drain, folded once per call
         try:
             while True:
                 batch = await self._pop_batch()

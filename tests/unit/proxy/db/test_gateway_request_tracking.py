@@ -483,14 +483,14 @@ class FakeRedis:
     def __init__(self) -> None:
         self.lists: dict[str, list[str]] = {}
 
-    async def async_rpush(self, key: str, values: list[str]) -> int:
+    async def push(self, key: str, values: list[str]) -> int:
         self.lists.setdefault(key, []).extend(values)
         return len(self.lists[key])
 
-    async def async_lpop(self, key: str, count: int) -> list[str] | None:
+    async def pop(self, key: str, count: int) -> list[str]:
         queue = self.lists.get(key, [])
         if not queue:
-            return None
+            return []
         popped, self.lists[key] = queue[:count], queue[count:]
         return popped
 
@@ -533,7 +533,7 @@ class FakeLeasePodLock:
 
 def _buffer(redis: FakeRedis, *, leader: bool) -> tuple[GatewayRequestRedisBuffer, FakePodLock]:
     lock = FakePodLock(leader=leader)
-    return GatewayRequestRedisBuffer(redis_cache=redis, pod_lock_manager=lock), lock  # pyright: ignore[reportArgumentType]  # duck-typed fakes
+    return GatewayRequestRedisBuffer(buffer=redis, pod_lock_manager=lock), lock  # pyright: ignore[reportArgumentType]  # duck-typed fakes
 
 
 def test_non_leader_workers_push_to_redis_and_never_touch_the_database():
@@ -611,7 +611,7 @@ def test_leader_keeps_the_lease_so_staggered_pods_cost_one_statement_per_interva
     client = FakePrismaClient()
     lease = FakeLease()
     pods = tuple(
-        GatewayRequestRedisBuffer(redis_cache=redis, pod_lock_manager=FakeLeasePodLock(lease, f"pod-{i}"))  # pyright: ignore[reportArgumentType]  # duck-typed fakes
+        GatewayRequestRedisBuffer(buffer=redis, pod_lock_manager=FakeLeasePodLock(lease, f"pod-{i}"))  # pyright: ignore[reportArgumentType]  # duck-typed fakes
         for i in range(4)
     )
 
@@ -678,33 +678,33 @@ def test_leader_requeues_to_redis_when_the_database_commit_fails():
 
 
 class ExplodingRedis(FakeRedis):
-    async def async_rpush(self, key: str, values: list[str]) -> int:
+    async def push(self, key: str, values: list[str]) -> int:
         raise RuntimeError("redis gone")
 
 
 class UnreadableRedis(FakeRedis):
-    async def async_lpop(self, key: str, count: int) -> list[str] | None:
+    async def pop(self, key: str, count: int) -> list[str]:
         raise RuntimeError("redis gone mid-flush")
 
 
 class LegacyKeyReadFailureRedis(FakeRedis):
-    async def async_lpop(self, key: str, count: int) -> list[str] | None:
+    async def pop(self, key: str, count: int) -> list[str]:
         if key == REDIS_GATEWAY_REQUESTS_BUFFER_KEY:
             raise RuntimeError("legacy redis key unreadable")
-        return await super().async_lpop(key, count)
+        return await super().pop(key, count)
 
 
 class FailureAfterFullV2BatchRedis(FakeRedis):
-    async def async_lpop(self, key: str, count: int) -> list[str] | None:
+    async def pop(self, key: str, count: int) -> list[str]:
         if key == REDIS_GATEWAY_REQUESTS_BUFFER_KEY_V2 and not self.lists.get(key):
             raise RuntimeError("redis read failed after full batch")
-        return await super().async_lpop(key, count)
+        return await super().pop(key, count)
 
 
 class UnwritableRedis(FakeRedis):
     """Pops succeed, pushes fail: a Redis that went read-only between the leader's pop and its re-queue."""
 
-    async def async_rpush(self, key: str, values: list[str]) -> int:
+    async def push(self, key: str, values: list[str]) -> int:
         raise RuntimeError("redis read-only")
 
 
