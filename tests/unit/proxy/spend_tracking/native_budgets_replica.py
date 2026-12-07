@@ -49,6 +49,9 @@ def refused_redis_client() -> RedisClient:
 
 
 SET_MAX_SCRIPT_MARKER: Final = "tonumber(cur) < tonumber(ARGV[1])"
+_INFO_SERVER_TEXT: Final = b"# Server\r\nredis_version:7.4.0\r\n"
+# The client's version read at startup, which no test counts among the commands it sends
+_INFO_SERVER_REPLY: Final = b"$%d\r\n%s\r\n" % (len(_INFO_SERVER_TEXT), _INFO_SERVER_TEXT)
 
 
 def _bulk(value: float | None) -> bytes:
@@ -124,6 +127,8 @@ class RespRedis:
         return b":1\r\n"
 
     def answer(self, command: tuple[str, ...]) -> bytes:
+        if command[0].upper() == "INFO":
+            return _INFO_SERVER_REPLY
         self.commands.append(command)
         name, *args = command
         for key in self.values.keys() & set(args):
