@@ -260,6 +260,7 @@ impl Admit {
             .then(|| Reason::new(Refused::Credential, "model_access_group_budget"))
     }
 
+    /// A supervised web search needs a price even without a budget so the spend log can record it.
     /// A caller with a budget is charged what the Rust route prices its call at, so a call the
     /// route leaves unpriced would charge it nothing and never bring it nearer its budget. Such a
     /// call goes to Python, which prices it: a body asking for what the route leaves unpriced, or a
@@ -268,7 +269,10 @@ impl Admit {
     /// search. One unpriced deployment anywhere in the group or its fallbacks sends the whole
     /// call to Python on purpose, since that is the safe direction for budgets.
     fn unpriced_reason(&self, caller: &Authenticated<RustRows>, fields: &Fields) -> Option<Reason> {
-        if budgets::counters(caller, budgets::Settings::default()).is_empty() {
+        let supervised_search =
+            self.companion == Companion::Python && litellm_inference_messages::searches(fields);
+        if !supervised_search && budgets::counters(caller, budgets::Settings::default()).is_empty()
+        {
             return None;
         }
         if let Some(unpriced) = litellm_inference_messages::detect_unpriced(fields) {

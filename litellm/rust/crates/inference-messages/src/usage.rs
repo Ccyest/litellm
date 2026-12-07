@@ -48,7 +48,7 @@ pub fn detect_unpriced(request: &Map<String, Value>) -> Option<Unpriced> {
 
 /// Whether `request` offers the web search server tool, whose searches bill at the row's search price. Any
 /// `web_search_*` version counts, so one newer than the wire types does too
-pub(crate) fn searches(request: &Map<String, Value>) -> bool {
+pub fn searches(request: &Map<String, Value>) -> bool {
     request
         .get("tools")
         .and_then(Value::as_array)
