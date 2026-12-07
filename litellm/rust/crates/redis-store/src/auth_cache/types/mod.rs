@@ -1,3 +1,4 @@
+mod app;
 mod bag;
 mod budget;
 mod budget_limit;
@@ -17,6 +18,7 @@ mod user;
 
 pub(super) use self::record::decode;
 pub use self::{
+    app::AppDefinitionEntry,
     bag::{Bag, Dict, Ints, Lists},
     budget::{BudgetEntry, BudgetFullEntry},
     budget_limit::BudgetLimitEntry,
