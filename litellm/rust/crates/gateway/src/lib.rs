@@ -202,7 +202,11 @@ pub(crate) async fn inference_over(
             .map(BudgetCheck::to_registered)
             .chain(configured)
             .chain([key_limiter.to_registered()])
-            .chain(spend_log.into_iter().flat_map(SpendLog::to_registered))
+            .chain(
+                spend_log
+                    .into_iter()
+                    .flat_map(|spend_log| spend_log.to_registered(config)),
+            )
             .collect(),
     )?
     .logging_over(router.clone());

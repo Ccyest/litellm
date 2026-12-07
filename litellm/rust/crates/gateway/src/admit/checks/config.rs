@@ -265,6 +265,8 @@ fn set_by_its_variable(config: &Config) -> bool {
 /// `middleware::request_allowlist`, and `head::forwarded_for` names the address the Rust app
 /// cannot resolve as Python does. The settings that start the spend log cleanup jobs are
 /// [`unenforced`], and the interval and the `maximum_spend_logs_cleanup_*` keys only tune those jobs.
+/// The spend log callback reads `disable_error_logs` unless it is written as a value `lax_bool`
+/// reads as on and the proxy's `is True` as off, where the two would log different failures.
 fn general(config: &Config, buffered: bool) -> impl Iterator<Item = Box<str>> + '_ {
     let GeneralSettings {
         master_key: _,
@@ -351,7 +353,6 @@ fn general(config: &Config, buffered: bool) -> impl Iterator<Item = Box<str>> + 
             max_parallel_requests,
             global_max_parallel_requests,
             max_response_size_mb,
-            disable_error_logs,
             plugins,
             coordination_redis,
             pass_through_endpoints,
@@ -377,6 +378,9 @@ fn general(config: &Config, buffered: bool) -> impl Iterator<Item = Box<str>> + 
         by: [
             proxy_batch_write_at => unschedulable,
             store_prompts_in_spend_logs => stores_prompts,
+            disable_error_logs => |flag: &Option<IsTrueFlag>| {
+                flag.is_some_and(IsTrueFlag::is_on_only_by_lax_bool)
+            },
         ]
     )
     .chain(
@@ -787,16 +791,8 @@ mod tests {
         "general_settings:\n  proxy_batch_write_at: .inf\n",
         "general_settings.proxy_batch_write_at"
     )]
-    #[case::disable_error_logs_is_false(
-        "general_settings:\n  disable_error_logs: false\n",
-        "general_settings.disable_error_logs"
-    )]
-    #[case::disable_error_logs_is_false_text(
-        "general_settings:\n  disable_error_logs: \"false\"\n",
-        "general_settings.disable_error_logs"
-    )]
-    #[case::disable_error_logs_is_invalid_text(
-        "general_settings:\n  disable_error_logs: \"invalid\"\n",
+    #[case::disable_error_logs_is_true_text(
+        "general_settings:\n  disable_error_logs: \"true\"\n",
         "general_settings.disable_error_logs"
     )]
     #[case::store_prompts_in_spend_logs_is_true_text(
@@ -993,6 +989,21 @@ mod tests {
                 messages_only(&Config::from_yaml(yaml).unwrap())
             ),
             (vec![], None)
+        );
+    }
+
+    #[rstest]
+    #[case::true_("true")]
+    #[case::false_("false")]
+    #[case::false_text("\"false\"")]
+    #[case::null("null")]
+    #[case::a_word_that_is_no_flag("\"maybe\"")]
+    fn error_logs_both_hosts_read_alike_are_honored(#[case] value: &str) {
+        assert_eq!(
+            written(&format!(
+                "general_settings:\n  disable_error_logs: {value}\n"
+            )),
+            Vec::<String>::new()
         );
     }
 
