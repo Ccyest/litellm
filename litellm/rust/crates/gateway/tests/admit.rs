@@ -381,6 +381,10 @@ impl Sent {
 #[case::virtual_key_budgets_without_database("virtual_key_budgets_without_database")]
 #[case::end_user("end_user")]
 #[case::end_user_token_database("end_user_token_database")]
+#[case::outage_handling_token_database("outage_handling_token_database")]
+#[case::outage_handling_token_database_stored_config(
+    "outage_handling_token_database_stored_config"
+)]
 #[case::virtual_key_team("virtual_key_team")]
 #[case::virtual_key_owner("virtual_key_owner")]
 #[case::virtual_key_project("virtual_key_project")]
