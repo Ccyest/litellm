@@ -1,11 +1,26 @@
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
+from dataclasses import dataclass
 from typing import Final
+from uuid import uuid4
 
 from litellm.redis.stores.transaction_buffer.handle import TransactionBufferHandle
 
-__all__ = ["TransactionBufferStore"]
+__all__ = ["LegacySpendBatch", "TransactionBufferStore"]
+
+
+@dataclass(frozen=True, slots=True)
+class LegacySpendBatch:
+    """What one delivery appends to each queue, as ``(queue, value)`` pairs. Publishing it again under the same
+    ``delivery`` appends nothing to a queue that already took its values, so a failed publish is retried whole."""
+
+    delivery: str
+    entries: tuple[tuple[str, str], ...]
+
+    @classmethod
+    def fresh(cls, entries: Iterable[tuple[str, str]]) -> LegacySpendBatch:
+        return cls(str(uuid4()), tuple(entries))
 
 
 class TransactionBufferStore:
@@ -31,12 +46,18 @@ class TransactionBufferStore:
             return ()
         return await self._handle.push_all(tuple((queue, tuple(values)) for queue, values in entries))
 
+    async def publish_legacy(self, batch: LegacySpendBatch) -> Sequence[int]:
+        """Appends the batch's values to each of its queues once in one round trip. Returns each queue's length, in
+        the order the queues first appear."""
+        return await self._handle.publish_legacy(batch.delivery, batch.entries)
+
     async def pop(self, queue: str, count: int) -> Sequence[str]:
         """Takes up to ``count`` of the oldest values out of the queue. Empty when the queue is."""
         return await self._handle.pop(queue, count)
 
     async def pop_all(self, takes: Sequence[tuple[str, int]]) -> Sequence[Sequence[str]]:
-        """Takes up to each queue's count of its oldest values in one round trip, in the order given."""
+        """Takes up to each queue's count of its oldest values in one round trip, in the order given. A queue
+        whose pop failed reads as empty when another queue gave up values."""
         if not takes:
             return ()
         return await self._handle.pop_all(tuple(takes))

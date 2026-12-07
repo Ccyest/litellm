@@ -11,6 +11,7 @@ class MemoryTransactionBuffer:
 
     def __init__(self) -> None:
         self.lists: dict[str, list[str]] = {}
+        self.receipts: set[tuple[str, str]] = set()
         self.down = False
 
     def _check_up(self) -> None:
@@ -30,6 +31,15 @@ class MemoryTransactionBuffer:
 
     async def push_all(self, entries: Sequence[tuple[str, Sequence[str]]]) -> Sequence[int]:
         return [await self.push(queue, values) for queue, values in entries]
+
+    async def publish_legacy(self, delivery: str, entries: Sequence[tuple[str, str]]) -> Sequence[int]:
+        self._check_up()
+        queues = list(dict.fromkeys(queue for queue, _ in entries))
+        for queue in queues:
+            if (queue, delivery) not in self.receipts:
+                self.lists.setdefault(queue, []).extend(value for held, value in entries if held == queue)
+                self.receipts.add((queue, delivery))
+        return [len(self.lists[queue]) for queue in queues]
 
     async def pop(self, queue: str, count: int) -> Sequence[str]:
         self._check_up()

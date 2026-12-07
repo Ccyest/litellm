@@ -1,6 +1,6 @@
 use litellm_redis_store::{
     ErrorKind,
-    transaction_buffer::{Queue, TransactionBuffer},
+    transaction_buffer::{LegacySpendBatch, Queue, TransactionBuffer},
 };
 use pyo3::prelude::*;
 
@@ -71,6 +71,19 @@ impl PyTransactionBuffer {
         let entries = queues(entries);
         redis_async(py, "async_rpush_pipeline", kind_error, async move {
             store.push_all(&entries).await
+        })
+    }
+
+    fn publish_legacy<'py>(
+        &self,
+        py: Python<'py>,
+        delivery: String,
+        entries: Vec<(Spelled<Queue>, String)>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let store = self.store()?;
+        let batch = LegacySpendBatch::delivered(delivery, queues(entries));
+        redis_async(py, "async_rpush_pipeline", kind_error, async move {
+            store.publish_legacy(&batch).await
         })
     }
 

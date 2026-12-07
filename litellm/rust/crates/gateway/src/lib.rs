@@ -202,7 +202,7 @@ pub(crate) async fn inference_over(
             .map(BudgetCheck::to_registered)
             .chain(configured)
             .chain([key_limiter.to_registered()])
-            .chain(spend_log.map(SpendLog::to_registered))
+            .chain(spend_log.into_iter().flat_map(SpendLog::to_registered))
             .collect(),
     )?
     .logging_over(router.clone());
@@ -331,6 +331,7 @@ mod tests {
             &Environment::default(),
             std::time::Duration::from_secs(10),
             crate::host::auth::keys::memory_cache(),
+            litellm_config::SpendSettings::default(),
         );
         let inference = build_inference(
             &config,
