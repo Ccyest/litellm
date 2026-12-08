@@ -115,6 +115,8 @@ async def _personal_key_team_grants(caller: UserAPIKeyAuth) -> ProfileGrants | N
     per_team_grants: Final[list[_TeamGrantEntry]] = []  # mutable-ok: collects readable team grants
     candidate_servers: Final[set[str]] = set()  # mutable-ok: tracks servers with at least one team profile grant
     for team in status.teams:
+        if caller.org_id is not None and team.organization_id not in (None, caller.org_id):
+            continue
         perm = _team_permission(team)
         if _is_unreadable(team.object_permission_id, perm):
             return UnreadableGrants()
@@ -131,6 +133,7 @@ async def _personal_key_team_grants(caller: UserAPIKeyAuth) -> ProfileGrants | N
             update={
                 "team_id": team.team_id,
                 "org_id": caller.org_id or team.organization_id,
+                "access_group_ids": None,
                 "team_metadata": TypeAdapter(Mapping[str, object]).validate_python(
                     team.model_dump().get("metadata") or {}
                 ),

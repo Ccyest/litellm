@@ -826,3 +826,44 @@ async def test_personal_key_owner_lookup_error_marks_status_unreadable(monkeypat
 
     assert status.unreadable is True
     assert status.teams == ()
+
+
+@pytest.mark.asyncio
+async def test_personal_key_team_access_check_strips_key_access_groups_and_respects_org(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen_sources: Final[list[UserAPIKeyAuth]] = []  # mutable-ok: records source copies passed to access lookup
+
+    async def fake_access(
+        auth: UserAPIKeyAuth | None = None,
+        *,
+        keyless_source: bool = False,
+        require_readable_team_policy: bool = False,
+    ) -> MCPServerAccess:
+        del keyless_source, require_readable_team_policy
+        assert auth is not None
+        seen_sources.append(auth)
+        return MCPServerAccess(server_ids=("wiki",), scope="scoped")
+
+    team_same_org: Final = _owner_team("t1", {"tickets": "admin", "wiki": "reader"})
+    team_other_org: Final = LiteLLM_TeamTableCachedObj(
+        team_id="t2",
+        organization_id="org-b",
+        object_permission_id="perm-t2",
+        object_permission=LiteLLM_ObjectPermissionTable(
+            object_permission_id="perm-t2",
+            mcp_auth_profiles={"tickets": "other-org"},
+        ),
+    )
+    _install_personal_key_teams(
+        monkeypatch,
+        PersonalKeyOwnerTeams(teams=(team_same_org, team_other_org), unreadable=False, withheld=()),
+    )
+    monkeypatch.setattr(MCPRequestHandler, "get_mcp_server_access", staticmethod(fake_access))
+
+    caller: Final = _personal_caller().model_copy(update={"org_id": "org-a", "access_group_ids": ["grp-tickets"]})
+
+    assert await caller_auth_profile_grants(caller) == ({"wiki": "reader"},)
+    assert len(seen_sources) == 1
+    assert seen_sources[0].team_id == "t1"
+    assert seen_sources[0].access_group_ids is None
