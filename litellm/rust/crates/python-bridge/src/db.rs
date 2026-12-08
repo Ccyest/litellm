@@ -91,6 +91,15 @@ pub(crate) fn quaint_url(url: &str, resolve_root_cert: &Bound<'_, PyAny>) -> PyR
     Ok(unpinned.pin(sslcerts).to_string())
 }
 
+/// The url a libpq client such as psycopg connects with for the url Prisma connects with. A host
+/// `urlsplit` refuses raises `ValueError`, as `urlsplit` does.
+#[pyfunction]
+pub(crate) fn libpq_url(url: &str) -> PyResult<String> {
+    litellm_db_resolve::libpq::connect_options(url)
+        .map(|options| options.to_string())
+        .map_err(|error| PyValueError::new_err(error.to_string()))
+}
+
 /// The Rust pool's endpoint for the url Prisma connects with.
 #[pyclass(frozen, name = "DatabaseEndpoint")]
 pub(crate) struct DatabaseEndpoint(ConnectOptions);

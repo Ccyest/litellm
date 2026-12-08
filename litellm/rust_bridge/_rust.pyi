@@ -2309,6 +2309,7 @@ class DatabaseEndpoint:
         replica: bool = False,
     ) -> Future[DatabaseEndpoint]: ...
 
+def libpq_url(url: str) -> str: ...
 def quaint_url(url: str, resolve_root_cert: Callable[[str, str, int], str]) -> str: ...
 
 @final
@@ -2999,6 +3000,7 @@ __all__ = [
     "jwt_is_jwt",
     "jwt_presents_claims",
     "jwt_unverified_claims",
+    "libpq_url",
     "messages",
     "messages_optional_params",
     "ocr",

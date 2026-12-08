@@ -1844,6 +1844,14 @@ class TestStripPrismaQueryParams:
 
         assert self._query(cleaned) == {"sslmode": "verify-full", "sslrootcert": "/ca.pem"}
 
+    def test_without_litellm_only_a_url_without_a_query_passes_through(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setitem(sys.modules, "litellm.rust_bridge._rust", None)
+        url: Final = "postgresql://postgres@127.0.0.1:5432/sql_work_budget"
+
+        assert ProxyExtrasDBManager._strip_prisma_query_params(url) == url
+        with pytest.raises(ImportError):
+            ProxyExtrasDBManager._strip_prisma_query_params(f"{url}?sslmode=require")
+
     def test_prisma_only_params_are_dropped_and_plain_urls_pass_through(self):
         url = "postgresql://u:p@pooler:6543/db?schema=tenant&pgbouncer=true&connection_limit=5&connect_timeout=3"
 

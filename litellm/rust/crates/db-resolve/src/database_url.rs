@@ -1,6 +1,8 @@
 //! A database url split the way Python's `urlsplit` splits it, so a rewrite for another format changes the
 //! query and leaves the rest as written.
 
+use std::net::Ipv6Addr;
+
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC};
 
 use crate::query::Query;
@@ -11,6 +13,12 @@ pub(crate) const UNRESERVED: AsciiSet = NON_ALPHANUMERIC
     .remove(b'.')
     .remove(b'_')
     .remove(b'~');
+
+/// A bracketed host Python's `urlsplit` refuses. The message carries no part of the url, since the url may
+/// carry a password.
+#[derive(Debug, thiserror::Error)]
+#[error("Invalid IPv6 URL")]
+pub struct InvalidIpv6Url;
 
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct DatabaseUrl {
@@ -38,6 +46,45 @@ impl DatabaseUrl {
                 .map(str::to_owned),
         }
     }
+
+    /// `Err` where `urlsplit` raises for the brackets around the host: a bracket left unclosed, text beside
+    /// the brackets, or brackets around anything but an IPv6 address or an IPvFuture.
+    pub(crate) fn check_host(&self) -> Result<(), InvalidIpv6Url> {
+        let Some((_, rest)) = self.head.split_once("//") else {
+            return Ok(());
+        };
+        let netloc = &rest[..rest.find('/').unwrap_or(rest.len())];
+        let host_and_port = netloc.rsplit_once('@').map_or(netloc, |(_, host)| host);
+        match (netloc.contains('['), netloc.contains(']')) {
+            (false, false) => Ok(()),
+            (true, true) => match host_and_port.split_once('[') {
+                Some(("", bracketed)) => {
+                    let (host, port) = bracketed.split_once(']').unwrap_or((bracketed, ""));
+                    match port.is_empty() || port.starts_with(':') {
+                        true => bracketed_host(host),
+                        false => Err(InvalidIpv6Url),
+                    }
+                }
+                _ => Err(InvalidIpv6Url),
+            },
+            _ => Err(InvalidIpv6Url),
+        }
+    }
+}
+
+fn bracketed_host(host: &str) -> Result<(), InvalidIpv6Url> {
+    let valid = match host.strip_prefix('v') {
+        Some(future) => future.split_once('.').is_some_and(|(version, rest)| {
+            !version.is_empty()
+                && version.chars().all(|c| c.is_ascii_hexdigit())
+                && !rest.is_empty()
+        }),
+        None => {
+            let address = host.split_once('%').map_or(host, |(address, _)| address);
+            address.parse::<Ipv6Addr>().is_ok()
+        }
+    };
+    valid.then_some(()).ok_or(InvalidIpv6Url)
 }
 
 /// `url` as Python's `urlsplit` reads it: without leading whitespace, without any tab or line break, and
