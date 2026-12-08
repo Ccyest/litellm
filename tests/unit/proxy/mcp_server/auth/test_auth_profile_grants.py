@@ -1001,3 +1001,35 @@ async def test_personal_key_revoked_team_profile_not_activated_by_key_or_org_acc
     )
 
     assert await caller_auth_profile_grants(_personal_caller()) == ()
+
+
+@pytest.mark.asyncio
+async def test_personal_key_peer_source_without_team_grant_conflicts_with_named_team_profile(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _install_personal_key_teams(
+        monkeypatch,
+        PersonalKeyOwnerTeams(
+            teams=(_owner_team("t1", {"tickets": "team-a-cred"}), _owner_team("t2", None)),
+            unreadable=False,
+            withheld=(),
+        ),
+        team_server_access={
+            "t1": MCPServerAccess(server_ids=("tickets",), scope="scoped"),
+            "t2": MCPServerAccess(server_ids=("tickets",), scope="scoped"),
+        },
+    )
+
+    async def team_policy(
+        source: UserAPIKeyAuth | None = None,
+        *,
+        require_readable_policy: bool = False,
+    ) -> list[str]:
+        del require_readable_policy
+        return ["tickets"] if source is not None and source.team_id == "t1" else []
+
+    monkeypatch.setattr(MCPRequestHandler, "_get_allowed_mcp_servers_for_policy", staticmethod(team_policy))
+
+    assert await caller_auth_profile_grants(_personal_caller()) == (
+        {"tickets": ConflictingProfileGrant(("default", "team-a-cred"))},
+    )

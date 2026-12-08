@@ -129,6 +129,7 @@ async def _personal_key_team_grants(caller: UserAPIKeyAuth) -> ProfileGrants | N
         return None
     team_grants: Final[list[ProfileGrants]] = []  # mutable-ok: collects per-team effective grants for admitted servers
     admitted_by_teams: Final[set[str]] = set()  # mutable-ok: team-admitted servers
+    other_source_admitted: Final[set[str]] = set()  # mutable-ok: servers admitted without the team's own grant
     for team, grant in per_team_grants:
         source = caller.model_copy(
             update={
@@ -144,20 +145,24 @@ async def _personal_key_team_grants(caller: UserAPIKeyAuth) -> ProfileGrants | N
             source,
             require_readable_policy=True,
         )
-        team_candidates = candidate_servers.intersection(team_own_servers)
-        if not team_candidates:
-            continue
         access = await MCPRequestHandler.get_mcp_server_access(
             source,
             require_readable_team_policy=True,
         )
-        admitted = team_candidates.intersection(access.server_ids)
+        effective_candidates = candidate_servers.intersection(access.server_ids)
+        if not effective_candidates:
+            continue
+        admitted = effective_candidates.intersection(team_own_servers)
+        other_source_admitted.update(effective_candidates.difference(admitted))
         if not admitted:
             continue
         admitted_by_teams.update(admitted)
         team_grants.append(MappingProxyType({sid: grant.get(sid, RESERVED_PROFILE_ID) for sid in admitted}))
     if not team_grants:
         return None
+    non_team_conflicts: Final = admitted_by_teams.intersection(other_source_admitted)
+    if non_team_conflicts:
+        team_grants.append(MappingProxyType({sid: RESERVED_PROFILE_ID for sid in non_team_conflicts}))
     if caller.access_group_ids:
         from litellm.proxy.auth.auth_checks import get_mcp_server_ids_from_access_groups
         from litellm.proxy.mcp_server.mcp_server_manager import global_mcp_server_manager
