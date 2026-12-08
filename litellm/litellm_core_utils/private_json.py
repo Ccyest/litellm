@@ -1,3 +1,4 @@
+import contextlib
 import json
 import os
 import stat
@@ -7,6 +8,7 @@ from pathlib import Path
 from typing import Final
 
 PRIVATE_DIR_MODE: Final = 0o700
+PRIVATE_FILE_MODE: Final = 0o600
 
 
 def ensure_private_dir(directory: Path) -> None:
@@ -88,3 +90,41 @@ def write_private_json(path: str, data: Mapping[str, object]) -> None:
 def write_private_bytes(path: str, data: bytes) -> None:
     """Atomically write bytes to path with owner-only permissions (0600); a reader holding the old file keeps it whole"""
     commit_staged_json(stage_private_bytes(path, data), path)
+
+
+def _open_private(path: str, flags: int) -> int:
+    fd: Final = os.open(path, flags, PRIVATE_FILE_MODE)
+    with contextlib.suppress(AttributeError, OSError):
+        os.fchmod(fd, PRIVATE_FILE_MODE)
+    return fd
+
+
+def _keeps_token_file_modes() -> bool:
+    return os.getenv("LITELLM_TOKEN_FILES_KEEP_MODE", "").lower() == "true"
+
+
+def write_private_text(path: str, text: str) -> None:
+    with open(path, "w", opener=None if _keeps_token_file_modes() else _open_private) as f:
+        f.write(text)
+
+
+def tighten_private_file(target: str | int) -> None:
+    if os.name == "nt" or _keeps_token_file_modes():
+        return
+    with contextlib.suppress(AttributeError, OSError):
+        mode: Final = stat.S_IMODE(os.fstat(target).st_mode if isinstance(target, int) else os.stat(target).st_mode)
+        if mode & 0o077:
+            if isinstance(target, int):
+                os.fchmod(target, mode & ~0o077)
+            else:
+                os.chmod(target, mode & ~0o077)
+
+
+def tighten_private_stream(stream: object) -> None:
+    fileno: Final[object] = getattr(stream, "fileno", None)
+    if not callable(fileno):
+        return
+    with contextlib.suppress(AttributeError, OSError):
+        fd: Final[object] = fileno()
+        if isinstance(fd, int):
+            tighten_private_file(fd)
