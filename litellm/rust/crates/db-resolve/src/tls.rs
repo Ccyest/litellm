@@ -21,6 +21,24 @@ pub(crate) enum When {
     Required,
 }
 
+/// The CAs a server's certificate is checked against, as libpq's `sslrootcert` spells them.
+#[derive(Clone, Debug, PartialEq, Eq, strum::Display, strum::EnumString)]
+#[strum(serialize_all = "snake_case")]
+pub(crate) enum Roots {
+    System,
+    #[strum(default, transparent)]
+    File(String),
+}
+
+impl Roots {
+    fn file(self) -> Option<PathBuf> {
+        match self {
+            Self::System => None,
+            Self::File(path) => Some(PathBuf::from(path)),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Check {
     Chain,
@@ -30,7 +48,7 @@ pub(crate) enum Check {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Verify {
     pub check: Check,
-    pub root_cert: Option<PathBuf>,
+    pub roots: Roots,
 }
 
 /// What a url asks of TLS, whichever dialect spelled it.
@@ -79,8 +97,17 @@ impl Pending {
 }
 
 impl Tls {
+    /// libpq reads `sslrootcert=system` under any mode but `disable` as `verify-full` and refuses a weaker
+    /// one, so reading it as `verify-full` fails closed the same way. A check against the system roots always
+    /// covers the host, as libpq allows them only under `verify-full`.
     pub(crate) fn read(query: &Query) -> Self {
-        let mode = query.ssl_mode();
+        let libpq_system_roots = query.get(Key::Sslcert).is_none()
+            && query.get(Key::Sslrootcert).map(str::parse) == Some(Ok(Roots::System));
+        let mode = match query.ssl_mode() {
+            SslModeText::Disable => SslModeText::Disable,
+            _ if libpq_system_roots => SslModeText::VerifyFull,
+            mode => mode,
+        };
         let libpq_check = match mode {
             SslModeText::VerifyCa => Some(Check::Chain),
             SslModeText::VerifyFull => Some(Check::ChainAndHost),
@@ -94,13 +121,16 @@ impl Tls {
             libpq_check.is_some() || libpq_root_cert.is_some(),
             |accept| accept.parse() != Ok(SslAccept::AcceptInvalidCerts),
         );
-        let verify = strict.then(|| Verify {
-            check: libpq_check.unwrap_or(Check::ChainAndHost),
-            root_cert: query
-                .get(Key::Sslcert)
-                .or(libpq_root_cert)
-                .map(PathBuf::from),
-        });
+        let roots = match (query.get(Key::Sslcert), libpq_root_cert) {
+            (Some(path), _) => Roots::File(path.to_owned()),
+            (None, Some(text)) => text.parse().unwrap_or(Roots::System),
+            (None, None) => Roots::System,
+        };
+        let check = match roots {
+            Roots::System => Check::ChainAndHost,
+            Roots::File(_) => libpq_check.unwrap_or(Check::ChainAndHost),
+        };
+        let verify = strict.then_some(Verify { check, roots });
         match when(mode, verify.is_some()) {
             None => Self::Off,
             Some(when) => Self::On { when, verify },
@@ -153,7 +183,7 @@ impl SettledTls {
             Self::Off => (SslMode::Disable, None),
             Self::IfOffered => (SslMode::Prefer, None),
             Self::Required(None) => (SslMode::Require, None),
-            Self::Required(Some(Verify { check, root_cert })) => (check.into(), root_cert),
+            Self::Required(Some(Verify { check, roots })) => (check.into(), roots.file()),
         }
     }
 }
@@ -167,6 +197,15 @@ fn when(mode: SslModeText, verified: bool) -> Option<When> {
         }
         SslModeText::Unknown if verified => Some(When::Required),
         SslModeText::Unknown => Some(When::IfOffered),
+    }
+}
+
+impl From<Check> for SslModeText {
+    fn from(check: Check) -> Self {
+        match check {
+            Check::Chain => Self::VerifyCa,
+            Check::ChainAndHost => Self::VerifyFull,
+        }
     }
 }
 

@@ -6,11 +6,9 @@
 use std::fmt;
 
 use percent_encoding::{AsciiSet, utf8_percent_encode};
-use url::{Host, Url};
 
 use crate::{
-    database_url::{DatabaseUrl, UNRESERVED},
-    location::DEFAULT_PORT,
+    database_url::{DatabaseUrl, UNRESERVED, server},
     query::{Key, SslModeText},
     tls::SslAccept,
 };
@@ -139,17 +137,6 @@ fn quote_plus(text: &str) -> String {
     utf8_percent_encode(text, QUOTE_PLUS)
         .to_string()
         .replace(' ', "+")
-}
-
-/// The host and port in a url's head, which is the url up to its query.
-fn server(head: &str) -> (String, u16) {
-    let parsed = Url::parse(head).ok();
-    let host = parsed.as_ref().and_then(Url::host).map(|host| match host {
-        Host::Ipv6(address) => address.to_string(),
-        other => other.to_string().to_lowercase(),
-    });
-    let port = parsed.as_ref().and_then(Url::port).unwrap_or(DEFAULT_PORT);
-    (host.unwrap_or_default(), port)
 }
 
 #[cfg(test)]

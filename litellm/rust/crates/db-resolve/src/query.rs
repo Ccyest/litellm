@@ -2,7 +2,9 @@
 
 use url::{Url, form_urlencoded};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, strum::EnumString, strum::IntoStaticStr)]
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, strum::Display, strum::EnumString, strum::IntoStaticStr,
+)]
 #[strum(serialize_all = "kebab-case")]
 pub(crate) enum SslModeText {
     Disable,
@@ -46,6 +48,14 @@ pub(crate) enum Key {
 }
 
 impl Key {
+    /// Whether `Tls` is read from the key. A rewrite for another format writes these again from that `Tls`.
+    pub(crate) const fn spells_tls(self) -> bool {
+        matches!(
+            self,
+            Self::Sslmode | Self::Sslaccept | Self::Sslcert | Self::Sslrootcert
+        )
+    }
+
     /// Whether libpq reads the key. It refuses a url that carries any other, so a url for a libpq client
     /// keeps only these.
     pub(crate) const fn read_by_libpq(self) -> bool {

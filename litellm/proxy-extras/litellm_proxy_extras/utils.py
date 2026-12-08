@@ -740,9 +740,9 @@ class ProxyExtrasDBManager:
 
     @staticmethod
     def _strip_prisma_query_params(url: str) -> str:
-        """The libpq URL psycopg connects with for the Prisma-dialect ``url``: Prisma-only params
-        dropped and Prisma's CA moved back to ``sslrootcert``. The rewrite lives in Rust
-        (``litellm-db-resolve``), beside the rewrite for Prisma. Without litellm installed, as in the
+        """The libpq URL psycopg connects with for ``url``: Prisma-only params dropped and TLS
+        written so psycopg verifies what Prisma and the native pool verify. The rewrite lives in Rust
+        (``litellm-db-resolve``), which reads the same URL for the native pool. Without litellm installed, as in the
         standalone SQL work budget job, a URL with no query has nothing to rewrite and passes through."""
         try:
             from litellm.rust_bridge._rust import libpq_url

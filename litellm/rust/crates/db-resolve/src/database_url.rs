@@ -4,8 +4,9 @@
 use std::net::Ipv6Addr;
 
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC};
+use url::{Host, Url};
 
-use crate::query::Query;
+use crate::{location::DEFAULT_PORT, query::Query};
 
 /// The characters Python's `urllib.parse.quote(text, safe="")` leaves as they are.
 pub(crate) const UNRESERVED: AsciiSet = NON_ALPHANUMERIC
@@ -108,4 +109,15 @@ fn is_scheme(text: &str) -> bool {
         && text
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+}
+
+/// The host and port a url's `head` connects to, for a caller that asks the server before connecting.
+pub(crate) fn server(head: &str) -> (String, u16) {
+    let parsed = Url::parse(head).ok();
+    let host = parsed.as_ref().and_then(Url::host).map(|host| match host {
+        Host::Ipv6(address) => address.to_string(),
+        other => other.to_string().to_lowercase(),
+    });
+    let port = parsed.as_ref().and_then(Url::port).unwrap_or(DEFAULT_PORT);
+    (host.unwrap_or_default(), port)
 }

@@ -91,13 +91,17 @@ pub(crate) fn quaint_url(url: &str, resolve_root_cert: &Bound<'_, PyAny>) -> PyR
     Ok(unpinned.pin(sslcerts).to_string())
 }
 
-/// The url a libpq client such as psycopg connects with for the url Prisma connects with. A host
-/// `urlsplit` refuses raises `ValueError`, as `urlsplit` does.
+/// The url a libpq client such as psycopg connects with for the url Prisma connects with, asking the server
+/// first when the url verifies only if TLS is offered. A host `urlsplit` refuses raises `ValueError`, as
+/// `urlsplit` does.
 #[pyfunction]
-pub(crate) fn libpq_url(url: &str) -> PyResult<String> {
-    litellm_db_resolve::libpq::connect_options(url)
-        .map(|options| options.to_string())
-        .map_err(|error| PyValueError::new_err(error.to_string()))
+pub(crate) fn libpq_url(py: Python<'_>, url: &str) -> PyResult<String> {
+    let runtime = litellm_host_python::runtime_handle()?;
+    let unsettled = litellm_db_resolve::libpq::connect_options(url)
+        .map_err(|error| PyValueError::new_err(error.to_string()))?;
+    Ok(py
+        .detach(|| runtime.block_on(unsettled.settle()))
+        .to_string())
 }
 
 /// The Rust pool's endpoint for the database url the Python host assembled, in the operator's spelling.
