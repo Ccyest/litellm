@@ -141,7 +141,9 @@ async def _personal_key_team_grants(caller: UserAPIKeyAuth) -> ProfileGrants | N
         )
         access = await MCPRequestHandler.get_mcp_server_access(source, require_readable_team_policy=True)
         admitted = (
-            candidate_servers if access.scope == "unscoped" else candidate_servers.intersection(access.server_ids)
+            candidate_servers.intersection(grant.keys())
+            if access.scope == "unscoped"
+            else candidate_servers.intersection(access.server_ids)
         )
         if not admitted:
             continue

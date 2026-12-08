@@ -720,6 +720,15 @@ def _install_personal_key_teams(
             ({"tickets": ConflictingProfileGrant(("bots", "default"))},),
             id="named-profile-vs-implicit-default-peer-team-conflicts",
         ),
+        pytest.param(
+            (_owner_team("t1", {"tickets": "bots"}), _owner_team("t2", None)),
+            {
+                "t1": MCPServerAccess(server_ids=("tickets",), scope="scoped"),
+                "t2": MCPServerAccess(server_ids=(), scope="unscoped"),
+            },
+            ({"tickets": "bots"},),
+            id="unscoped-peer-team-without-profile-does-not-create-false-conflict",
+        ),
     ],
 )
 async def test_personal_key_inherits_owner_team_profile_grants(
