@@ -112,6 +112,17 @@ impl Query {
             .map(|(_, value)| value.as_str())
     }
 
+    /// The last value the url gives `key`, empty or not, for a key quaint reads from its last pair whatever it
+    /// says.
+    pub(crate) fn last(&self, key: Key) -> Option<&str> {
+        let wanted: &'static str = key.into();
+        self.0
+            .iter()
+            .rev()
+            .find(|(name, _)| name == wanted)
+            .map(|(_, value)| value.as_str())
+    }
+
     pub(crate) fn ssl_mode(&self) -> SslModeText {
         self.get(Key::Sslmode).map_or(SslModeText::Prefer, |text| {
             text.parse().unwrap_or(SslModeText::Unknown)
