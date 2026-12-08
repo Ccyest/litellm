@@ -566,6 +566,12 @@ def validate_redirect_uri_shape(parsed: ParseResult) -> bool:
             "or a registered native callback (e.g. cursor://).",
             hint="Add the full URI to MCP_TRUSTED_NATIVE_REDIRECT_URIS for custom native clients.",
         )
+    validate_redirect_uri_hygiene(parsed)
+    return False
+
+
+def validate_redirect_uri_hygiene(parsed: ParseResult) -> None:
+    """Raise unless ``parsed`` has a host, no fragment, no userinfo and no backslash in the host."""
     if parsed.fragment:
         _oauth_invalid_request(
             "redirect_uri must not contain a URL fragment (#...).",
@@ -582,7 +588,6 @@ def validate_redirect_uri_shape(parsed: ParseResult) -> bool:
         _oauth_invalid_request(
             "redirect_uri host must not contain backslashes.",
         )
-    return False
 
 
 def _resolve_proxy_base_for_redirect(request: Request) -> str | None:

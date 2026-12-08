@@ -22,13 +22,14 @@ from starlette.responses import Response
 from litellm.caching.caching import DualCache
 from litellm.llms.base_llm.auth.jwt_signing import rfc7638_thumbprint
 from litellm.proxy.auth.dpop import access_token_hash
-from litellm.proxy.common_utils.encrypt_decrypt_utils import encrypt_value_helper
+from litellm.proxy.common_utils.encrypt_decrypt_utils import encrypt_bearer_token, encrypt_value_helper
 from litellm.proxy.mcp_server.gateway_dcr_flow import (
-    _AUTH_CODE_DEBUG_KEY,
+    _CONNECT_FLOW_PREFIX,
     ACCESS_TOKEN_TOKEN_TYPE,
     CONNECT_FLOW_COOKIE_PREFIX,
     GATEWAY_AUTH_CODE_PREFIX,
     GATEWAY_AUTH_CODE_TTL_SECONDS,
+    GATEWAY_DCR_CLIENT_ID_PREFIX,
     HOSTED_CLIENT_ROUTES,
     HOSTED_CREDENTIAL_TTL_SECONDS,
     JWT_BEARER_GRANT_TYPE,
@@ -276,6 +277,31 @@ async def test_register_rejects_bad_redirect_uris(redirect_uris):
     )
     assert response.status_code == 400
     assert json.loads(response.body)["error"] in ("invalid_redirect_uri", "invalid_client_metadata")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "redirect_uri, reason",
+    [
+        ("http://[::1", "well-formed"),
+        ("https://claude.ai/cb#fragment", "fragment"),
+        ("https:///cb", "host"),
+        ("https://host\\evil.example/cb", "backslash"),
+    ],
+)
+async def test_register_refuses_a_malformed_redirect_uri_as_invalid_redirect_uri(
+    redirect_uri: str, reason: str
+) -> None:
+    response: Final = await register_aggregate_client(
+        request=_request(path="/register", method="POST"),
+        request_body={"redirect_uris": [redirect_uri]},
+        token_exchange_available=True,
+    )
+
+    body: Final = json.loads(response.body)
+    assert response.status_code == 400
+    assert body["error"] == "invalid_redirect_uri"
+    assert reason in body["error_description"]
 
 
 @pytest.mark.asyncio
@@ -880,13 +906,13 @@ async def test_manual_delivery_renders_pasteable_callback_url_for_loopback_clien
 async def test_manual_delivery_code_gets_the_longer_ttl_and_redirect_code_does_not():
     _, manual = await _complete(LOOPBACK_REDIRECT_URI, delivery="manual")
     manual_code = parse_qs(urlparse(_callback_url_from_page(manual)).query)["code"][0]
-    opened_manual = _open_sealed(manual_code, GATEWAY_AUTH_CODE_PREFIX, _GatewayAuthCode, _AUTH_CODE_DEBUG_KEY)
+    opened_manual: Final = _open_sealed(manual_code, GATEWAY_AUTH_CODE_PREFIX, _GatewayAuthCode)
     assert opened_manual is not None
     assert opened_manual.exp - opened_manual.iat == MANUAL_DELIVERY_AUTH_CODE_TTL_SECONDS
 
     _, redirected = await _complete(LOOPBACK_REDIRECT_URI, delivery=None)
     redirect_code = parse_qs(urlparse(redirected.headers["location"]).query)["code"][0]
-    opened_redirect = _open_sealed(redirect_code, GATEWAY_AUTH_CODE_PREFIX, _GatewayAuthCode, _AUTH_CODE_DEBUG_KEY)
+    opened_redirect: Final = _open_sealed(redirect_code, GATEWAY_AUTH_CODE_PREFIX, _GatewayAuthCode)
     assert opened_redirect is not None
     assert opened_redirect.exp - opened_redirect.iat == GATEWAY_AUTH_CODE_TTL_SECONDS
 
@@ -1124,10 +1150,10 @@ async def _finish_connect_page(response, scoped_server=None):
     return parse_qs(urlparse(completed.headers["location"]).query)["code"][0]
 
 
-def _sealed_wire_json(sealed, prefix, debug_key):
-    from litellm.proxy.common_utils.encrypt_decrypt_utils import decrypt_value_helper
+def _sealed_wire_json(sealed: str, prefix: str) -> Mapping[str, object]:
+    from litellm.proxy.common_utils.encrypt_decrypt_utils import decrypt_bearer_token
 
-    raw = decrypt_value_helper(sealed.removeprefix(prefix), debug_key, return_original_value=False)
+    raw: Final = decrypt_bearer_token(sealed, prefix=prefix)
     assert isinstance(raw, str)
     return json.loads(raw)
 
@@ -1143,16 +1169,14 @@ def test_legacy_server_scope_payloads_open_as_single_server_ids():
         "exp": 2,
         "resource_server_id": "server-1",
     }
-    encrypted_flow_payload: Final = encrypt_value_helper(json.dumps(flow_payload))
-    assert isinstance(encrypted_flow_payload, str)
-    opened_flow: Final = _open_sealed(encrypted_flow_payload, "", _ConnectFlow, "gateway_connect_flow")
+    sealed_flow: Final = encrypt_bearer_token(json.dumps(flow_payload), prefix=_CONNECT_FLOW_PREFIX)
+    opened_flow: Final = _open_sealed(sealed_flow, _CONNECT_FLOW_PREFIX, _ConnectFlow)
     assert opened_flow is not None
     assert opened_flow.resource_server_ids == ("server-1",)
-    rejected_flow_payload: Final = encrypt_value_helper(
-        json.dumps(flow_payload | {"resource_server_ids": ["server-1"]})
+    rejected_flow: Final = encrypt_bearer_token(
+        json.dumps(flow_payload | {"resource_server_ids": ["server-1"]}), prefix=_CONNECT_FLOW_PREFIX
     )
-    assert isinstance(rejected_flow_payload, str)
-    assert _open_sealed(rejected_flow_payload, "", _ConnectFlow, "gateway_connect_flow") is None
+    assert _open_sealed(rejected_flow, _CONNECT_FLOW_PREFIX, _ConnectFlow) is None
 
     code_payload: Final = {
         "user_id": "u1",
@@ -1164,35 +1188,20 @@ def test_legacy_server_scope_payloads_open_as_single_server_ids():
         "exp": 2,
         "resource_server_id": "server-1",
     }
-    encrypted_code_payload: Final = encrypt_value_helper(json.dumps(code_payload))
-    assert isinstance(encrypted_code_payload, str)
-    opened_code: Final = _open_sealed(
-        f"{GATEWAY_AUTH_CODE_PREFIX}{encrypted_code_payload}",
-        GATEWAY_AUTH_CODE_PREFIX,
-        _GatewayAuthCode,
-        _AUTH_CODE_DEBUG_KEY,
-    )
+    sealed_code: Final = encrypt_bearer_token(json.dumps(code_payload), prefix=GATEWAY_AUTH_CODE_PREFIX)
+    opened_code: Final = _open_sealed(sealed_code, GATEWAY_AUTH_CODE_PREFIX, _GatewayAuthCode)
     assert opened_code is not None
     assert opened_code.resource_server_ids == ("server-1",)
-    rejected_code_payload: Final = encrypt_value_helper(
-        json.dumps(code_payload | {"resource_server_ids": ["server-1"]})
+    rejected_code: Final = encrypt_bearer_token(
+        json.dumps(code_payload | {"resource_server_ids": ["server-1"]}), prefix=GATEWAY_AUTH_CODE_PREFIX
     )
-    assert isinstance(rejected_code_payload, str)
-    assert (
-        _open_sealed(
-            f"{GATEWAY_AUTH_CODE_PREFIX}{rejected_code_payload}",
-            GATEWAY_AUTH_CODE_PREFIX,
-            _GatewayAuthCode,
-            _AUTH_CODE_DEBUG_KEY,
-        )
-        is None
-    )
+    assert _open_sealed(rejected_code, GATEWAY_AUTH_CODE_PREFIX, _GatewayAuthCode) is None
 
 
 def test_single_server_flow_and_code_payloads_keep_the_legacy_wire_key():
     flow_payload: Final = _sealed_wire_json(
         _seal(
-            "",
+            _CONNECT_FLOW_PREFIX,
             _ConnectFlow(
                 user_id="u1",
                 client_id="client-1",
@@ -1204,8 +1213,7 @@ def test_single_server_flow_and_code_payloads_keep_the_legacy_wire_key():
                 resource_server_ids=("server-1",),
             ),
         ),
-        "",
-        "gateway_connect_flow",
+        _CONNECT_FLOW_PREFIX,
     )
     assert flow_payload["resource_server_id"] == "server-1"
     assert "resource_server_ids" not in flow_payload
@@ -1225,7 +1233,6 @@ def test_single_server_flow_and_code_payloads_keep_the_legacy_wire_key():
             ),
         ),
         GATEWAY_AUTH_CODE_PREFIX,
-        _AUTH_CODE_DEBUG_KEY,
     )
     assert code_payload["resource_server_id"] == "server-1"
     assert "resource_server_ids" not in code_payload
@@ -1250,9 +1257,7 @@ async def test_scoped_authorize_runs_connect_page_with_sealed_scope():
     assert location.path == "/ui/connect/"
     assert set(parse_qs(location.query)) == {"connect_flow"}
     _, cookies = _flow_cookie_from(response)
-    assert _sealed_wire_json(next(iter(cookies.values())), "", "gateway_connect_flow")["resource_server_id"] == (
-        "github-id"
-    )
+    assert _sealed_wire_json(next(iter(cookies.values())), _CONNECT_FLOW_PREFIX)["resource_server_id"] == ("github-id")
     described = await _describe_page(response, scoped_server=github, vendor=_VendorCredential("absent"))
     assert json.loads(described.body) == {
         "state": "interactive",
@@ -1271,9 +1276,7 @@ async def test_scoped_authorize_runs_connect_page_with_sealed_scope():
     assert completed.status_code == 303
     assert present.calls == [("u1", "github-id")]
     code = parse_qs(urlparse(completed.headers["location"]).query)["code"][0]
-    assert _sealed_wire_json(code, GATEWAY_AUTH_CODE_PREFIX, "gateway_authorization_code")["resource_server_id"] == (
-        "github-id"
-    )
+    assert _sealed_wire_json(code, GATEWAY_AUTH_CODE_PREFIX)["resource_server_id"] == "github-id"
     token_response = await _redeem(code, client_id)
     assert token_response.status_code == 200
     principal = _opened_principal(json.loads(token_response.body))
@@ -1297,7 +1300,7 @@ async def test_aggregate_scope_seals_server_through_redemption_and_refresh(resou
         )
     assert response.status_code == 303
     _, cookies = _flow_cookie_from(response)
-    sealed_flow: Final = _sealed_wire_json(next(iter(cookies.values())), "", "gateway_connect_flow")
+    sealed_flow: Final = _sealed_wire_json(next(iter(cookies.values())), _CONNECT_FLOW_PREFIX)
     assert sealed_flow["resource_server_id"] == "github-id"
 
     code: Final = await _finish_connect_page(response, scoped_server=github)
@@ -1342,7 +1345,7 @@ async def test_multi_server_scope_seals_set_through_consent_redemption_and_refre
         )
     assert response.status_code == 303
     handle, cookies = _flow_cookie_from(response)
-    sealed_flow: Final = _sealed_wire_json(next(iter(cookies.values())), "", "gateway_connect_flow")
+    sealed_flow: Final = _sealed_wire_json(next(iter(cookies.values())), _CONNECT_FLOW_PREFIX)
     assert sealed_flow["resource_server_ids"] == ["alpha-id", "beta-id"]
 
     vendor: Final = _VendorCredential("absent")
@@ -1393,7 +1396,7 @@ async def test_multi_server_scope_seals_set_through_consent_redemption_and_refre
         )
     assert completed.status_code == 303
     code: Final = parse_qs(urlparse(completed.headers["location"]).query)["code"][0]
-    sealed_code: Final = _sealed_wire_json(code, GATEWAY_AUTH_CODE_PREFIX, "gateway_authorization_code")
+    sealed_code: Final = _sealed_wire_json(code, GATEWAY_AUTH_CODE_PREFIX)
     assert sealed_code["resource_server_ids"] == ["alpha-id", "beta-id"]
 
     with patch(_MANAGER_PATCH) as manager:
@@ -1451,7 +1454,7 @@ async def test_per_server_resource_takes_precedence_over_conflicting_scope() -> 
             scope="litellm:mcp_server:linear",
         )
     _, cookies = _flow_cookie_from(response)
-    sealed_flow: Final = _sealed_wire_json(next(iter(cookies.values())), "", "gateway_connect_flow")
+    sealed_flow: Final = _sealed_wire_json(next(iter(cookies.values())), _CONNECT_FLOW_PREFIX)
     assert sealed_flow["resource_server_id"] == "github-id"
 
 
@@ -1529,7 +1532,7 @@ async def test_unscoped_resources_leave_flow_and_token_byte_identical(resource, 
     assert location.path == "/ui/connect/"
     assert set(parse_qs(location.query)) == {"connect_flow"}
     _, cookies = _flow_cookie_from(response)
-    assert "resource_server_ids" not in _sealed_wire_json(next(iter(cookies.values())), "", "gateway_connect_flow")
+    assert "resource_server_ids" not in _sealed_wire_json(next(iter(cookies.values())), _CONNECT_FLOW_PREFIX)
     vendor = _VendorCredential("absent")
     described = await _describe_page(response, vendor=vendor)
     assert json.loads(described.body)["state"] == "unscoped"
@@ -1537,7 +1540,7 @@ async def test_unscoped_resources_leave_flow_and_token_byte_identical(resource, 
     completed = await _complete_page(response, vendor=vendor)
     assert vendor.calls == []
     code = parse_qs(urlparse(completed.headers["location"]).query)["code"][0]
-    assert "resource_server_ids" not in _sealed_wire_json(code, GATEWAY_AUTH_CODE_PREFIX, "gateway_authorization_code")
+    assert "resource_server_ids" not in _sealed_wire_json(code, GATEWAY_AUTH_CODE_PREFIX)
     token_response = await _redeem(code, client_id)
     payload = json.loads(token_response.body)
     assert _opened_principal(payload).resource_server_ids is None
@@ -1927,7 +1930,7 @@ async def test_native_authorize_renders_consent_page_and_sets_flow_cookie():
     assert 'action="https://llm.example.com/authorize/complete"' in body
     handle, cookies = _consent_cookie_from(response)
     assert "httponly" in response.headers["set-cookie"].lower()
-    flow = _sealed_wire_json(next(iter(cookies.values())), "", "gateway_connect_flow")
+    flow: Final = _sealed_wire_json(next(iter(cookies.values())), _CONNECT_FLOW_PREFIX)
     assert flow["audience"] == "proxy_api"
     assert flow["client_id"] == client_id
     assert flow["redirect_uri"] == LOOPBACK_REDIRECT_URI
@@ -2333,7 +2336,7 @@ async def test_native_approve_seals_audience_and_chosen_team_into_the_code():
     assert location.path == "/callback"
     query = parse_qs(location.query)
     assert query["state"] == ["client-state-123"]
-    wire = _sealed_wire_json(query["code"][0], GATEWAY_AUTH_CODE_PREFIX, _AUTH_CODE_DEBUG_KEY)
+    wire: Final = _sealed_wire_json(query["code"][0], GATEWAY_AUTH_CODE_PREFIX)
     assert wire["audience"] == "proxy_api"
     assert wire["team_id"] == "team-b"
     assert wire["user_id"] == "u1"
@@ -2507,7 +2510,7 @@ async def test_mcp_code_ignores_the_minter_and_still_yields_a_session_pair():
 async def test_mcp_wire_formats_carry_no_native_client_fields():
     client_id = (await _register([REDIRECT_URI]))["client_id"]
     handle, cookies = _flow_cookie_from(_authorize(client_id, session_user_id="u1"))
-    flow_wire = _sealed_wire_json(next(iter(cookies.values())), "", "gateway_connect_flow")
+    flow_wire: Final = _sealed_wire_json(next(iter(cookies.values())), _CONNECT_FLOW_PREFIX)
     assert "audience" not in flow_wire
     assert "team_id" not in flow_wire
     completed = await complete_connect_flow(
@@ -2518,7 +2521,7 @@ async def test_mcp_wire_formats_carry_no_native_client_fields():
         team_id="team-a",
         decision="approve",
     )
-    code_wire = _sealed_wire_json(_code_from(completed), GATEWAY_AUTH_CODE_PREFIX, _AUTH_CODE_DEBUG_KEY)
+    code_wire: Final = _sealed_wire_json(_code_from(completed), GATEWAY_AUTH_CODE_PREFIX)
     assert "audience" not in code_wire
     assert "team_id" not in code_wire
 
@@ -3581,7 +3584,7 @@ async def test_unscoped_flow_cookie_keeps_the_legacy_wire_shape() -> None:
     response: Final = _scoped_authorize(client_id, "https://llm.example.com/mcp")
     assert response.status_code == 303
     _, cookies = _flow_cookie_from(response)
-    sealed_flow: Final = _sealed_wire_json(next(iter(cookies.values())), "", "gateway_connect_flow")
+    sealed_flow: Final = _sealed_wire_json(next(iter(cookies.values())), _CONNECT_FLOW_PREFIX)
     assert "resource_server_ids" not in sealed_flow
     assert "resource_server_id" not in sealed_flow
 
@@ -3600,7 +3603,7 @@ async def test_gateway_scope_still_narrows_when_the_resource_does_not_resolve() 
         )
     assert response.status_code == 303
     _, cookies = _flow_cookie_from(response)
-    sealed_flow: Final = _sealed_wire_json(next(iter(cookies.values())), "", "gateway_connect_flow")
+    sealed_flow: Final = _sealed_wire_json(next(iter(cookies.values())), _CONNECT_FLOW_PREFIX)
     assert sealed_flow["resource_server_id"] == "alpha-id"
 
 
@@ -3856,7 +3859,7 @@ async def _complete_with_selection(
 
 def _sealed_code_from(completed: Response) -> tuple[str, Mapping[str, object]]:
     code: Final = parse_qs(urlparse(completed.headers["location"]).query)["code"][0]
-    return code, _sealed_wire_json(code, GATEWAY_AUTH_CODE_PREFIX, "gateway_authorization_code")
+    return code, _sealed_wire_json(code, GATEWAY_AUTH_CODE_PREFIX)
 
 
 async def _session_servers(code: str, client_id: str) -> tuple[str, ...] | None:
@@ -4056,7 +4059,7 @@ async def test_the_native_client_consent_flow_ignores_picks() -> None:
     consent: Final = await _native_authorize(client_id)
     completed: Final = await _complete_consent(consent, team_id="team-b", selected_server_ids=("catalog-id",))
     assert completed.status_code == 303
-    sealed: Final = _sealed_wire_json(_code_from(completed), GATEWAY_AUTH_CODE_PREFIX, "gateway_authorization_code")
+    sealed: Final = _sealed_wire_json(_code_from(completed), GATEWAY_AUTH_CODE_PREFIX)
     assert "resource_server_ids" not in sealed
     assert "resource_server_id" not in sealed
 
@@ -4255,3 +4258,90 @@ async def test_an_agent_refusal_at_redemption_leaves_the_assertion_unused() -> N
     served: Final = await _redeem_assertion_native(_Minter(), _Redeemer(), cache=cache)
 
     assert (refused.status_code, served.status_code) == (400, 200)
+
+
+async def test_the_token_endpoint_refuses_a_reprefixed_ciphertext() -> None:
+    stored_value: Final = encrypt_value_helper(
+        json.dumps(
+            {
+                "user_id": "admin",
+                "client_id": "client-1",
+                "redirect_uri": REDIRECT_URI,
+                "code_challenge": CODE_CHALLENGE,
+                "jti": "code-jti",
+                "iat": 1,
+                "exp": 4_000_000_000,
+            }
+        )
+    )
+    assert isinstance(stored_value, str)
+
+    response: Final = await _redeem(f"{GATEWAY_AUTH_CODE_PREFIX}{stored_value}", "client-1")
+
+    assert response.status_code == 400
+    assert json.loads(response.body)["error"] == "invalid_grant"
+
+
+@pytest.mark.parametrize(
+    "redirect_uri",
+    [
+        "http://evil.example/cb",
+        "https://a.example/" + "x" * 3000,
+        "javascript:alert(1)",
+        "https://user@evil.example/cb",
+        "http://[::1",
+        "myapp://user@evil.example/cb",
+        "myapp://host.example/cb#fragment",
+        "javascript://x/%0aalert(1)",
+        "JAVASCRIPT://x/y",
+        "file://h/x",
+        "data://x/y",
+        "vbscript://x/y",
+        "blob://x/y",
+        "about://x/y",
+        "//host/cb",
+    ],
+)
+def test_a_client_id_carrying_a_redirect_that_registration_refuses_does_not_open(redirect_uri: str) -> None:
+    crafted: Final = GATEWAY_DCR_CLIENT_ID_PREFIX + str(
+        encrypt_value_helper(json.dumps({"redirect_uris": [redirect_uri], "iat": 0}))
+    )
+
+    assert open_gateway_dcr_client(crafted) is None
+
+
+def test_a_client_id_carrying_a_redirect_over_the_length_limit_does_not_open() -> None:
+    crafted: Final = GATEWAY_DCR_CLIENT_ID_PREFIX + str(
+        encrypt_value_helper(json.dumps({"redirect_uris": ["https://a.example/" + "x" * 300], "iat": 0}))
+    )
+
+    assert len(crafted) < MAX_CLIENT_ID_LENGTH
+    assert open_gateway_dcr_client(crafted) is None
+
+
+@pytest.mark.asyncio
+async def test_a_client_registered_under_a_since_removed_native_callback_still_opens(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    native_callback: Final = "myapp://client.example/oauth/callback"
+    monkeypatch.setenv("MCP_TRUSTED_NATIVE_REDIRECT_URIS", native_callback)
+    client_id: Final = (await _register([native_callback]))["client_id"]
+    monkeypatch.delenv("MCP_TRUSTED_NATIVE_REDIRECT_URIS")
+
+    assert open_gateway_dcr_client(client_id) is not None
+    revoked: Final = await revoke_refresh_token(
+        token="nonsense", client_id=client_id, master_key=MASTER_KEY, cache=DualCache()
+    )
+    assert revoked.status_code == 200
+    authorized: Final = _authorize(client_id, session_user_id="u1", redirect_uri=native_callback)
+    assert authorized.status_code == 303
+
+
+@pytest.mark.parametrize("native_callback", ["file://client.example/cb", "about://client.example/cb"])
+async def test_a_client_registered_under_a_listed_browser_scheme_callback_opens(
+    monkeypatch: pytest.MonkeyPatch, native_callback: str
+) -> None:
+    monkeypatch.setenv("MCP_TRUSTED_NATIVE_REDIRECT_URIS", native_callback)
+    client_id: Final = (await _register([native_callback]))["client_id"]
+
+    assert open_gateway_dcr_client(client_id) is not None

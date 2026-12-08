@@ -60,7 +60,9 @@ from litellm._logging import verbose_logger
 from litellm.caching.caching import DualCache
 from litellm.proxy.auth.dpop import DPOP_ALGORITHM, DPOP_PROOF_WINDOW_SECONDS, DpopProof, open_dpop_proof
 from litellm.proxy.common_utils.encrypt_decrypt_utils import (
+    decrypt_bearer_token,
     decrypt_value_helper,
+    encrypt_bearer_token,
     encrypt_value_helper,
 )
 from litellm.proxy.common_utils.html_forms.native_client_consent import (
@@ -76,6 +78,7 @@ from litellm.proxy.mcp_server.oauth_utils import (
     decode_upstream_scope,
     get_request_base_url,
     is_loopback_redirect_host,
+    validate_redirect_uri_hygiene,
     validate_redirect_uri_shape,
 )
 from litellm.proxy.mcp_server.outbound_credentials.session_credentials import (
@@ -157,15 +160,9 @@ MAX_CODE_VERIFIER_LENGTH: Final = 128
 """RFC 7636 section 4.1 bounds for the PKCE ``code_verifier``. Enforced so an out-of-range
 verifier gets a clean ``invalid_request`` instead of an opaque PKCE-mismatch."""
 
-_UNPREFIXED: Final = ""
-"""Prefix for a sealed value that carries no wire marker because it is never routed by
-prefix (the connect flow lives only in its own per-handle cookie, opened by that one
-handle). Named so the empty-string argument to ``_seal`` / ``_open_sealed`` reads as
-deliberate rather than a typo."""
+_CONNECT_FLOW_PREFIX: Final = "llm_cflow_"
 
 _CLIENT_RECORD_DEBUG_KEY: Final = "gateway_dcr_client"
-_CONNECT_FLOW_DEBUG_KEY: Final = "gateway_connect_flow"
-_AUTH_CODE_DEBUG_KEY: Final = "gateway_authorization_code"
 
 ReloadUserFailure = Literal["unresolvable", "unavailable", "faulted", "no_active_key"]
 ReloadUser = Callable[[str], Awaitable[ReloadUserFailure | None]]
@@ -515,18 +512,13 @@ def _seal(prefix: str, payload: BaseModel) -> str:
     whose strict models forbid unknown keys. This holds for every sealed artifact and every
     future optional claim by construction; it requires each optional field to default to
     ``None`` so reopening restores exactly what was sealed."""
-    return prefix + encrypt_value_helper(payload.model_dump_json(exclude_none=True))
+    return encrypt_bearer_token(payload.model_dump_json(exclude_none=True), prefix=prefix)
 
 
 _SealedModelT = TypeVar("_SealedModelT", bound=BaseModel)
 
 
-def _open_sealed(value: str, prefix: str, model: type[_SealedModelT], debug_key: str) -> _SealedModelT | None:
-    """Open a sealed value totally: anything that is not prefix-shaped, does not decrypt,
-    or does not validate returns ``None`` for the caller to map onto an OAuth error."""
-    if not value.startswith(prefix):
-        return None
-    decrypted: Final = decrypt_value_helper(value[len(prefix) :], debug_key, return_original_value=False)
+def _validated(decrypted: object, model: type[_SealedModelT]) -> _SealedModelT | None:
     if not isinstance(decrypted, str):
         return None
     try:
@@ -535,8 +527,51 @@ def _open_sealed(value: str, prefix: str, model: type[_SealedModelT], debug_key:
         return None
 
 
+def _open_sealed(value: str, prefix: str, model: type[_SealedModelT]) -> _SealedModelT | None:
+    """Open a sealed value totally: anything that is not prefix-shaped, does not decrypt,
+    or does not validate returns ``None`` for the caller to map onto an OAuth error."""
+    return _validated(decrypt_bearer_token(value, prefix=prefix), model)
+
+
+_BROWSER_EXECUTABLE_SCHEMES: Final = frozenset({"javascript", "data", "vbscript", "file", "blob", "about"})
+
+
+def _redirect_uri_rejection(uri: str, *, check_native_allowlist: bool = True) -> str | None:
+    try:
+        parsed: Final = urlparse(uri)
+        if not check_native_allowlist:
+            validate_redirect_uri_hygiene(parsed)
+            if parsed.scheme not in ("http", "https"):
+                if parsed.scheme and (
+                    parsed.scheme not in _BROWSER_EXECUTABLE_SCHEMES or validate_redirect_uri_shape(parsed)
+                ):
+                    return None
+                return "each redirect URI must be http, https, or an app-specific scheme"
+        elif validate_redirect_uri_shape(parsed):
+            return None
+    except HTTPException as exc:
+        return str(exc.detail)
+    except ValueError:
+        return "each redirect URI must be a well-formed URI"
+    if parsed.scheme == "https" or (parsed.scheme == "http" and is_loopback_redirect_host(parsed)):
+        return None
+    return "each redirect URI must be https, http on a loopback host, or a registered native callback"
+
+
 def open_gateway_dcr_client(client_id: str) -> GatewayDcrClient | None:
-    return _open_sealed(client_id, GATEWAY_DCR_CLIENT_ID_PREFIX, GatewayDcrClient, _CLIENT_RECORD_DEBUG_KEY)
+    """Not purpose-bound, so the registration limits that do not depend on config are re-applied."""
+    if not client_id.startswith(GATEWAY_DCR_CLIENT_ID_PREFIX):
+        return None
+    decrypted: Final = decrypt_value_helper(
+        client_id[len(GATEWAY_DCR_CLIENT_ID_PREFIX) :], _CLIENT_RECORD_DEBUG_KEY, return_original_value=False
+    )
+    record: Final = _validated(decrypted, GatewayDcrClient)
+    if record is None or any(
+        len(uri) > MAX_REDIRECT_URI_LENGTH or _redirect_uri_rejection(uri, check_native_allowlist=False) is not None
+        for uri in record.redirect_uris
+    ):
+        return None
+    return record
 
 
 def _bounded_redirect_uri_strings(raw_uris: Sequence[object]) -> tuple[str, ...] | None:
@@ -584,24 +619,11 @@ async def register_aggregate_client(
             f"each redirect URI must be a string of at most {MAX_REDIRECT_URI_LENGTH} characters",
         )
     for uri in uris:
-        parsed = urlparse(uri)
-        try:
-            if validate_redirect_uri_shape(parsed):
-                continue  # allowlisted native callback, e.g. cursor://
-        except HTTPException as exc:
-            # The shared validator speaks HTTP; RFC 7591 registration answers with an OAuth
-            # error object, so translate the shape without re-deciding the rule.
-            return _oauth_error(400, "invalid_redirect_uri", str(exc.detail))
-        if parsed.scheme == "https" or (parsed.scheme == "http" and is_loopback_redirect_host(parsed)):
-            continue
-        return _oauth_error(
-            400,
-            "invalid_redirect_uri",
-            "each redirect URI must be https, http on a loopback host, or a registered native callback",
-        )
+        if (rejection := _redirect_uri_rejection(uri)) is not None:
+            return _oauth_error(400, "invalid_redirect_uri", rejection)
     now: Final = datetime.now(timezone.utc)
-    client_id: Final = _seal(
-        GATEWAY_DCR_CLIENT_ID_PREFIX, GatewayDcrClient(redirect_uris=uris, iat=int(now.timestamp()))
+    client_id: Final = GATEWAY_DCR_CLIENT_ID_PREFIX + encrypt_value_helper(
+        GatewayDcrClient(redirect_uris=uris, iat=int(now.timestamp())).model_dump_json(exclude_none=True)
     )
     if len(client_id) > MAX_CLIENT_ID_LENGTH:
         return _oauth_error(400, "invalid_client_metadata", "registered metadata is too large")
@@ -1012,7 +1034,7 @@ def _set_flow_cookie(response: Response, request: Request, handle: str, flow: _C
     path, secure = _cookie_path_and_secure(request)
     response.set_cookie(
         key=_flow_cookie_name(handle),
-        value=_seal(_UNPREFIXED, flow),
+        value=_seal(_CONNECT_FLOW_PREFIX, flow),
         max_age=CONNECT_FLOW_TTL_SECONDS,
         path=path,
         secure=secure,
@@ -1048,7 +1070,7 @@ def _open_flow_for(
     sealed_flow: Final = request.cookies.get(_flow_cookie_name(flow_handle))
     if sealed_flow is None:
         return _oauth_error(400, "invalid_request", "unknown or expired connect flow")
-    flow: Final = _open_sealed(sealed_flow, _UNPREFIXED, _ConnectFlow, _CONNECT_FLOW_DEBUG_KEY)
+    flow: Final = _open_sealed(sealed_flow, _CONNECT_FLOW_PREFIX, _ConnectFlow)
     if flow is None or now.timestamp() >= flow.exp:
         return _oauth_error(400, "invalid_request", "unknown or expired connect flow")
     if session_user_id is None:
@@ -2006,7 +2028,7 @@ async def _authorization_code_grant(
         return _oauth_error(400, "invalid_request", "code, redirect_uri, and code_verifier are required")
     if not MIN_CODE_VERIFIER_LENGTH <= len(code_verifier) <= MAX_CODE_VERIFIER_LENGTH:
         return _oauth_error(400, "invalid_request", "code_verifier must be 43 to 128 characters (RFC 7636)")
-    parsed: Final = _open_sealed(code, GATEWAY_AUTH_CODE_PREFIX, _GatewayAuthCode, _AUTH_CODE_DEBUG_KEY)
+    parsed: Final = _open_sealed(code, GATEWAY_AUTH_CODE_PREFIX, _GatewayAuthCode)
     if parsed is None:
         return _oauth_error(400, "invalid_grant", "the authorization code is invalid")
     if now.timestamp() >= parsed.exp:

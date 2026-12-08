@@ -38,8 +38,9 @@ from litellm.llms.custom_httpx.http_handler import (
 from litellm.proxy.auth.ip_address_utils import IPAddressUtils
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_utils.encrypt_decrypt_utils import (
+    decrypt_bearer_token,
     decrypt_value_helper,
-    encrypt_value_helper,
+    encrypt_bearer_token,
 )
 from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401  # legacy module exports
     _read_request_body,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
@@ -231,6 +232,9 @@ def invalidate_oauth_metadata_cache(server_id: str) -> None:
         _OAUTH_METADATA_FETCH_LOCKS.pop(cache_key, None)
 
 
+_OAUTH_STATE_PREFIX: Final = "llm_ostate_"
+
+
 def encode_state_with_base_url(
     base_url: str,
     original_state: str,
@@ -294,8 +298,7 @@ def encode_state_with_base_url(
         "authorization_response_iss_parameter_supported": authorization_response_iss_parameter_supported,
     }
     state_json: Final = json.dumps(state_data, sort_keys=True)
-    encrypted_state: Final = encrypt_value_helper(state_json)
-    return encrypted_state
+    return encrypt_bearer_token(state_json, prefix=_OAUTH_STATE_PREFIX)
 
 
 def decode_state_hash(encrypted_state: str) -> dict:
@@ -311,7 +314,7 @@ def decode_state_hash(encrypted_state: str) -> dict:
     Raises:
         Exception: If decryption fails or data is malformed
     """
-    decrypted_json: Final = decrypt_value_helper(encrypted_state, "oauth_state")
+    decrypted_json: Final = decrypt_bearer_token(encrypted_state, prefix=_OAUTH_STATE_PREFIX)
     if decrypted_json is None:
         raise ValueError("Failed to decrypt state parameter")
 
@@ -381,7 +384,7 @@ def seal_bridge_authorization_code(
         },
         sort_keys=True,
     )
-    return _BRIDGE_AUTH_CODE_PREFIX + encrypt_value_helper(payload)
+    return encrypt_bearer_token(payload, prefix=_BRIDGE_AUTH_CODE_PREFIX)
 
 
 def open_bridge_authorization_code(code: str) -> _BridgeAuthorizationCode | None:
@@ -391,10 +394,8 @@ def open_bridge_authorization_code(code: str) -> _BridgeAuthorizationCode | None
     behavior."""
     if not is_bridge_authorization_code(code):
         return None
-    decrypted: Final = decrypt_value_helper(
-        code[len(_BRIDGE_AUTH_CODE_PREFIX) :], "bridge_authorization_code", return_original_value=False
-    )
-    if not isinstance(decrypted, str):
+    decrypted: Final = decrypt_bearer_token(code, prefix=_BRIDGE_AUTH_CODE_PREFIX)
+    if decrypted is None:
         return None
     try:
         return _BridgeAuthorizationCode.model_validate_json(decrypted)
@@ -443,7 +444,7 @@ def seal_passthrough_authorization_code(
         },
         sort_keys=True,
     )
-    return _PASSTHROUGH_AUTH_CODE_PREFIX + encrypt_value_helper(payload)
+    return encrypt_bearer_token(payload, prefix=_PASSTHROUGH_AUTH_CODE_PREFIX)
 
 
 def open_passthrough_authorization_code(code: str) -> PassthroughAuthorizationCode | None:
@@ -452,10 +453,8 @@ def open_passthrough_authorization_code(code: str) -> PassthroughAuthorizationCo
     the existing caller-supplied-client behavior."""
     if not code.startswith(_PASSTHROUGH_AUTH_CODE_PREFIX):
         return None
-    decrypted: Final = decrypt_value_helper(
-        code[len(_PASSTHROUGH_AUTH_CODE_PREFIX) :], "passthrough_authorization_code", return_original_value=False
-    )
-    if not isinstance(decrypted, str):
+    decrypted: Final = decrypt_bearer_token(code, prefix=_PASSTHROUGH_AUTH_CODE_PREFIX)
+    if decrypted is None:
         return None
     try:
         return PassthroughAuthorizationCode.model_validate_json(decrypted)
@@ -1309,10 +1308,8 @@ def _open_managed_authorization_code(
 ) -> _ManagedAuthorizationCode | None:
     if not isinstance(code, str) or not code.startswith(_MANAGED_AUTH_CODE_PREFIX):
         return None
-    decoded_code: Final = decrypt_value_helper(
-        code[len(_MANAGED_AUTH_CODE_PREFIX) :], "managed_authorization_code", return_original_value=False
-    )
-    if not isinstance(decoded_code, str):
+    decoded_code: Final = decrypt_bearer_token(code, prefix=_MANAGED_AUTH_CODE_PREFIX)
+    if decoded_code is None:
         raise HTTPException(status_code=400, detail="Invalid authorization code")
     try:
         managed_code: Final = _ManagedAuthorizationCode.model_validate_json(decoded_code)
@@ -2949,7 +2946,7 @@ async def callback(
             else None
         )
         returned_code: Final = (
-            _MANAGED_AUTH_CODE_PREFIX + encrypt_value_helper(managed_code.model_dump_json())
+            encrypt_bearer_token(managed_code.model_dump_json(), prefix=_MANAGED_AUTH_CODE_PREFIX)
             if managed_code is not None
             else forwarded_code
         )

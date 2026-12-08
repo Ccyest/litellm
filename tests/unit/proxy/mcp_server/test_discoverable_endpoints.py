@@ -142,9 +142,7 @@ async def test_connect_readiness_agrees_with_egress_under_the_current_identity_b
 
     current: Final = _identity_binding(current_mode)
     proof_binding: Final = {"current": current, "previous": _identity_binding("enforce", "email")}.get(proof_from or "")
-    proof: Final = (
-        await current_binding_proof(proof_binding, "owner", "server") if proof_binding is not None else None
-    )
+    proof: Final = await current_binding_proof(proof_binding, "owner", "server") if proof_binding is not None else None
     await db.store_user_oauth_credential(
         credentials_prisma, "owner", "server", "vendor-token", expires_in=3600, identity_binding_proof=proof
     )
@@ -486,6 +484,11 @@ async def test_token_route_bridge_missing_registration_url_joins_discovery():
     assert fake_http_client.post.await_args.kwargs["data"]["redirect_uri"] == "https://client.example.com/cb"
 
 
+@pytest.fixture(autouse=True)
+def sealing_key(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("LITELLM_SALT_KEY", "sealing-test-salt")
+
+
 @pytest.fixture
 def trust_xff():
     """Force ``IPAddressUtils.is_request_from_trusted_proxy`` to True.
@@ -544,7 +547,7 @@ async def test_authorize_endpoint_includes_response_type():
     mock_request.headers = {}
 
     # Mock the encryption functions to avoid needing a signing key
-    with patch("litellm.proxy.mcp_server.discoverable_endpoints.encrypt_value_helper") as mock_encrypt:
+    with patch("litellm.proxy.mcp_server.discoverable_endpoints.encrypt_bearer_token") as mock_encrypt:
         mock_encrypt.return_value = "mocked_encrypted_state"
 
         # Call authorize endpoint
@@ -605,7 +608,7 @@ async def test_authorize_endpoint_allows_client_forwarded_modes(auth_type_value)
     mock_request.base_url = "https://litellm.example.com/"
     mock_request.headers = {}
 
-    with patch("litellm.proxy.mcp_server.discoverable_endpoints.encrypt_value_helper") as mock_encrypt:
+    with patch("litellm.proxy.mcp_server.discoverable_endpoints.encrypt_bearer_token") as mock_encrypt:
         mock_encrypt.return_value = "mocked_encrypted_state"
 
         response = await authorize(
@@ -661,7 +664,7 @@ async def test_authorize_endpoint_preserves_existing_query_params():
     mock_request.base_url = "https://litellm.example.com/"
     mock_request.headers = {}
 
-    with patch("litellm.proxy.mcp_server.discoverable_endpoints.encrypt_value_helper") as mock_encrypt:
+    with patch("litellm.proxy.mcp_server.discoverable_endpoints.encrypt_bearer_token") as mock_encrypt:
         mock_encrypt.return_value = "mocked_encrypted_state"
 
         response = await authorize(
@@ -785,7 +788,7 @@ async def test_authorize_endpoint_forwards_pkce_parameters():
     mock_request.headers = {}
 
     # Mock the encryption function
-    with patch("litellm.proxy.mcp_server.discoverable_endpoints.encrypt_value_helper") as mock_encrypt:
+    with patch("litellm.proxy.mcp_server.discoverable_endpoints.encrypt_bearer_token") as mock_encrypt:
         mock_encrypt.return_value = "mocked_encrypted_state_with_pkce"
 
         # Call authorize endpoint with PKCE parameters
@@ -2816,7 +2819,7 @@ async def test_authorize_endpoint_respects_x_forwarded_proto():
     mock_request.headers = {"X-Forwarded-Proto": "https"}  # Behind HTTPS proxy
 
     # Mock the encryption functions
-    with patch("litellm.proxy.mcp_server.discoverable_endpoints.encrypt_value_helper") as mock_encrypt:
+    with patch("litellm.proxy.mcp_server.discoverable_endpoints.encrypt_bearer_token") as mock_encrypt:
         mock_encrypt.return_value = "mocked_encrypted_state"
 
         # Call authorize endpoint
@@ -3108,7 +3111,7 @@ async def test_authorize_endpoint_respects_x_forwarded_host():
     }
 
     # Mock the encryption functions
-    with patch("litellm.proxy.mcp_server.discoverable_endpoints.encrypt_value_helper") as mock_encrypt:
+    with patch("litellm.proxy.mcp_server.discoverable_endpoints.encrypt_bearer_token") as mock_encrypt:
         mock_encrypt.return_value = "mocked_encrypted_state"
 
         # Call authorize endpoint
@@ -4079,9 +4082,6 @@ async def test_authorize_resolves_server_by_id_when_name_lookup_fails():
         patch.object(
             global_mcp_server_manager, "get_mcp_server_by_id", return_value=server
         ) as by_id,  # test-quality-ok: resolver seam
-        patch.object(
-            discoverable_endpoints, "encrypt_value_helper", return_value="encrypted-state"
-        ),  # test-quality-ok: flow seam
     ):
         response = await discoverable_endpoints.authorize(
             request=request,
@@ -4266,7 +4266,7 @@ async def test_authorize_root_resolves_single_oauth2_server():
     mock_request.headers = {}
 
     try:
-        with patch("litellm.proxy.mcp_server.discoverable_endpoints.encrypt_value_helper") as mock_encrypt:
+        with patch("litellm.proxy.mcp_server.discoverable_endpoints.encrypt_bearer_token") as mock_encrypt:
             mock_encrypt.return_value = "mocked_encrypted_state"
 
             # Call /authorize WITHOUT mcp_server_name, with dummy_client as client_id
@@ -5135,7 +5135,7 @@ async def test_oauth_authorize_includes_scopes_from_server_config():
     mock_request.base_url = "https://litellm.example.com/"
     mock_request.headers = {}
 
-    with patch("litellm.proxy.mcp_server.discoverable_endpoints.encrypt_value_helper") as mock_encrypt:
+    with patch("litellm.proxy.mcp_server.discoverable_endpoints.encrypt_bearer_token") as mock_encrypt:
         mock_encrypt.return_value = "encrypted_state"
 
         # Call authorize without explicit scope parameter
@@ -5190,7 +5190,7 @@ async def test_oauth_authorize_prefers_request_scope_over_server_config():
     mock_request.base_url = "https://litellm.example.com/"
     mock_request.headers = {}
 
-    with patch("litellm.proxy.mcp_server.discoverable_endpoints.encrypt_value_helper") as mock_encrypt:
+    with patch("litellm.proxy.mcp_server.discoverable_endpoints.encrypt_bearer_token") as mock_encrypt:
         mock_encrypt.return_value = "encrypted_state"
 
         # Call authorize WITH explicit scope parameter
@@ -5440,7 +5440,7 @@ async def test_authorize_endpoint_accepts_ipv4_loopback_range_and_ipv6_full_form
         "http://[0:0:0:0:0:0:0:1]:3000/cb",
         "http://localhost:3000/cb",
     ):
-        with patch("litellm.proxy.mcp_server.discoverable_endpoints.encrypt_value_helper") as mock_encrypt:
+        with patch("litellm.proxy.mcp_server.discoverable_endpoints.encrypt_bearer_token") as mock_encrypt:
             mock_encrypt.return_value = "mocked_encrypted_state"
             response = await authorize(
                 request=mock_request,
@@ -5780,7 +5780,7 @@ async def test_authorize_bridge_short_circuit_keeps_callback_and_redirect_trust(
     assert exc.value.status_code in (400, 403)
 
     with patch(
-        "litellm.proxy.mcp_server.discoverable_endpoints.encrypt_value_helper",
+        "litellm.proxy.mcp_server.discoverable_endpoints.encrypt_bearer_token",
         return_value="mocked_encrypted_state",
     ):
         response = await authorize_with_server(
@@ -5809,7 +5809,7 @@ async def test_authorize_non_bridge_client_forwarded_keeps_pre_bridge_contract()
     )
 
     with patch(
-        "litellm.proxy.mcp_server.discoverable_endpoints.encrypt_value_helper",
+        "litellm.proxy.mcp_server.discoverable_endpoints.encrypt_bearer_token",
         return_value="mocked_encrypted_state",
     ):
         response = await authorize_with_server(
@@ -6287,7 +6287,7 @@ async def test_authorize_clientless_bridge_loads_shared_client_before_choosing_t
             new=mock_update_server,
         ),
         patch(
-            "litellm.proxy.mcp_server.discoverable_endpoints.encrypt_value_helper",
+            "litellm.proxy.mcp_server.discoverable_endpoints.encrypt_bearer_token",
             return_value="mocked_encrypted_state",
         ),
     ):
@@ -6734,7 +6734,7 @@ async def test_bridge_authorize_gates_on_the_egress_server_access_resolver(
                 new=AsyncMock(return_value=allowed),
             ) as mock_allowed,
             patch(
-                "litellm.proxy.mcp_server.discoverable_endpoints.encrypt_value_helper",
+                "litellm.proxy.mcp_server.discoverable_endpoints.encrypt_bearer_token",
                 return_value="mocked_encrypted_state",
             ),
         ):
@@ -8620,7 +8620,9 @@ async def test_resolve_active_litellm_key_rejects_blocked_key(proxy_globals, rus
 
 
 @pytest.mark.asyncio
-async def test_resolve_active_litellm_key_fails_closed_on_malformed_expiry(proxy_globals, rust_auth_stores: RustAuthStores):
+async def test_resolve_active_litellm_key_fails_closed_on_malformed_expiry(
+    proxy_globals, rust_auth_stores: RustAuthStores
+):
     """A key whose stored expires string does not parse must fail closed to no-hash (the mint then
     returns invalid_request), not surface an unhandled 500. The active-state check runs outside the
     resolver's try, so it must be total over a bad expires rather than letting datetime.fromisoformat
@@ -8682,7 +8684,9 @@ async def test_resolve_active_litellm_key_db_outage_is_unavailable(proxy_globals
 
 
 @pytest.mark.asyncio
-async def test_resolve_active_litellm_key_permanent_engine_fault_is_faulted(proxy_globals, rust_auth_stores: RustAuthStores):
+async def test_resolve_active_litellm_key_permanent_engine_fault_is_faulted(
+    proxy_globals, rust_auth_stores: RustAuthStores
+):
     """A query engine that is missing or version-skewed cannot resolve any key until the deployment is
     repaired, so the resolver reports "faulted" (still statused 503 by the mint) rather than "unavailable",
     whose wording promises the outage is transient and asks the client to retry."""
@@ -8694,7 +8698,9 @@ async def test_resolve_active_litellm_key_permanent_engine_fault_is_faulted(prox
         _resolve_active_litellm_key,
     )
 
-    rust_auth_stores.key.rows[hash_token("sk-during-engine-fault")] = BinaryNotFoundError("query engine binary not found")
+    rust_auth_stores.key.rows[hash_token("sk-during-engine-fault")] = BinaryNotFoundError(
+        "query engine binary not found"
+    )
 
     proxy_globals.user_api_key_cache = UserApiKeyCache()
     proxy_globals.prisma_client = object()
@@ -9391,7 +9397,11 @@ async def test_store_per_user_token_server_side_reports_a_written_row_despite_a_
     from litellm.types.mcp_server.mcp_server_manager import MCPServer
 
     server: Final = MCPServer(
-        server_id="srv-cb-2", name="cb_server", url="https://upstream.example/mcp", transport="http", auth_type=MCPAuth.oauth2
+        server_id="srv-cb-2",
+        name="cb_server",
+        url="https://upstream.example/mcp",
+        transport="http",
+        auth_type=MCPAuth.oauth2,
     )
     fault: Final = RuntimeError("redis unavailable")
 
@@ -11845,7 +11855,7 @@ async def _authorize_query(server) -> dict:
     mock_request.base_url = "https://litellm.example.com/"
     mock_request.headers = {}
 
-    with patch("litellm.proxy.mcp_server.discoverable_endpoints.encrypt_value_helper") as mock_encrypt:
+    with patch("litellm.proxy.mcp_server.discoverable_endpoints.encrypt_bearer_token") as mock_encrypt:
         mock_encrypt.return_value = "encrypted_state"
         response = await authorize_with_server(
             request=mock_request,
@@ -12487,7 +12497,7 @@ def test_gateway_connect_complete_reads_each_picked_server(
 
     from litellm.models.object_permission import LiteLLM_ObjectPermissionTable
     from litellm.models.user import LiteLLM_UserTable
-    from litellm.proxy.common_utils.encrypt_decrypt_utils import decrypt_value_helper
+    from litellm.proxy.common_utils.encrypt_decrypt_utils import decrypt_bearer_token
     from litellm.proxy.mcp_server.gateway_dcr_flow import GATEWAY_AUTH_CODE_PREFIX
     from litellm.proxy.mcp_server.mcp_server_manager import global_mcp_server_manager
     from litellm.proxy.proxy_server import user_api_key_cache
@@ -12530,9 +12540,7 @@ def test_gateway_connect_complete_reads_each_picked_server(
     )
     assert response.status_code == 303, response.text
     code: Final = parse_qs(urlparse(response.headers["location"]).query)["code"][0]
-    sealed: Final = decrypt_value_helper(
-        code.removeprefix(GATEWAY_AUTH_CODE_PREFIX), "gateway_authorization_code", return_original_value=False
-    )
+    sealed: Final = decrypt_bearer_token(code, prefix=GATEWAY_AUTH_CODE_PREFIX)
     assert isinstance(sealed, str)
     granted: Final = json.loads(sealed).get("resource_server_ids")
     assert (None if granted is None else tuple(granted)) == sealed_ids
@@ -12555,8 +12563,8 @@ def test_gateway_authorize_routes_forward_server_scope(monkeypatch: pytest.Monke
     from http.cookies import SimpleCookie
     from urllib.parse import parse_qs, urlparse
 
-    from litellm.proxy.common_utils.encrypt_decrypt_utils import decrypt_value_helper
-    from litellm.proxy.mcp_server.gateway_dcr_flow import CONNECT_FLOW_COOKIE_PREFIX
+    from litellm.proxy.common_utils.encrypt_decrypt_utils import decrypt_bearer_token
+    from litellm.proxy.mcp_server.gateway_dcr_flow import _CONNECT_FLOW_PREFIX, CONNECT_FLOW_COOKIE_PREFIX
     from litellm.proxy.mcp_server.mcp_server_manager import global_mcp_server_manager
 
     monkeypatch.setattr(
@@ -12598,7 +12606,7 @@ def test_gateway_authorize_routes_forward_server_scope(monkeypatch: pytest.Monke
     flow_cookies: Final = SimpleCookie()
     flow_cookies.load(response.headers["set-cookie"])
     sealed_flow: Final = flow_cookies[f"{CONNECT_FLOW_COOKIE_PREFIX}{flow}"].value
-    decoded_flow: Final = decrypt_value_helper(sealed_flow, "gateway_connect_flow", return_original_value=False)
+    decoded_flow: Final = decrypt_bearer_token(sealed_flow, prefix=_CONNECT_FLOW_PREFIX)
     assert isinstance(decoded_flow, str)
     flow_payload: Final = json.loads(decoded_flow)
     assert flow_payload["resource_server_id"] == "scope-server-id"
@@ -15851,10 +15859,13 @@ async def test_managed_scope_code_cannot_cross_oauth_boundaries(jwt_oauth_identi
         requested_scope="tools.read tools.write",
         scope_user_id="other-user" if mismatch == "user" else "jwt-owner",
     )
-    code = endpoints._MANAGED_AUTH_CODE_PREFIX + (
-        "invalid"
+    code: Final = (
+        endpoints._MANAGED_AUTH_CODE_PREFIX + "invalid"
         if mismatch == "tampered"
-        else endpoints.encrypt_value_helper("{}" if mismatch == "invalid_payload" else payload.model_dump_json())
+        else endpoints.encrypt_bearer_token(
+            "{}" if mismatch == "invalid_payload" else payload.model_dump_json(),
+            prefix=endpoints._MANAGED_AUTH_CODE_PREFIX,
+        )
     )
     request = _token_request(
         {"Authorization": f"Bearer {_oauth_identity_jwt(signing_key, scope='litellm_proxy_admin')}"}
