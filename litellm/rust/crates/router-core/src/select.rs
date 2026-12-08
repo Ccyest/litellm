@@ -142,6 +142,15 @@ pub(crate) struct SelectInputs {
     pub refuse_uncertain: bool,
 }
 
+impl SelectInputs {
+    /// `_target_order` as the filters and a custom strategy read it: the level an order fallback
+    /// targets, else the one the request named.
+    pub(crate) fn target_order_for(&self, request: &RouterRequest) -> Option<i64> {
+        self.target_order
+            .or(request.target_order.filter(|_| !self.fallback_hop))
+    }
+}
+
 /// `simple_shuffle`: weighted by `_router_weights[group]`, else `weight`, else `rpm`, else
 /// `tpm`, each normalized by its maximum, else uniform. A metric is read only when every set
 /// before it weighed nothing, and a non-numeric one fails the pick then (`_metric_weight`).
@@ -531,7 +540,6 @@ impl<H: RouterHost> Call<'_, H> {
         {
             healthy.retain(|d| !excluded.iter().any(|id| id.as_str() == Some(d.id.as_str())));
         }
-        let request_order = request.target_order.filter(|_| !inputs.fallback_hop);
         // `async_callback_filter_deployments` runs after the cooldown and blocked filters on every
         // async candidate list but a deployment named by id and a listed pass-through pick.
         let preferred = if settings.callback_filters
@@ -549,7 +557,7 @@ impl<H: RouterHost> Call<'_, H> {
             );
             ctx.excluded_ids = &inputs.excluded_ids;
             ctx.skipped_ids = &inputs.failed_ids;
-            ctx.target_order = inputs.target_order.or(request_order);
+            ctx.target_order = inputs.target_order_for(request);
             let filtered = self
                 .host
                 .filter_deployments_by_callbacks(&ctx, healthy)
@@ -771,8 +779,7 @@ impl<H: RouterHost> Call<'_, H> {
         }
 
         let order = inputs
-            .target_order
-            .or(request_order)
+            .target_order_for(request)
             .or_else(|| healthy.iter().filter_map(|d| d.order()).min());
         if let Some(order) = order {
             healthy.retain(|d| d.order() == Some(order));

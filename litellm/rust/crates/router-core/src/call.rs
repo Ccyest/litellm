@@ -1640,6 +1640,9 @@ impl<H: RouterHost> Call<'_, H> {
                 name: &target.group,
                 fallback_depth: at.depth,
                 retry,
+                excluded_ids: &inputs.excluded_ids,
+                skipped_ids: &inputs.skipped_ids,
+                target_order: inputs.target_order_for(request),
             })
             .await?;
         let (routed, served_as) = match routed {

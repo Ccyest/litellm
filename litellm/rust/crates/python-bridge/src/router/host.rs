@@ -286,11 +286,15 @@ pub(crate) enum HostCall {
         candidates: Vec<String>,
     },
     /// Pre-routing before a pick resolves `model`: answered with the model group to resolve
-    /// instead (a string), a custom strategy's deployment document (a mapping), or `None`.
+    /// instead (a string), a custom strategy's deployment document (a mapping), or `None`. A
+    /// custom strategy reads the ids this request already failed on, as the callback filters do.
     PreRoute {
         model: String,
         fallback_depth: u32,
         retry: u32,
+        excluded_ids: Vec<String>,
+        skipped_ids: Vec<String>,
+        target_order: Option<i64>,
     },
     Cache(CacheCall),
     /// The deployment build's `os.environ/` references: answered with one value per ref.
@@ -792,6 +796,11 @@ impl RouterCache for PythonRouterCache {
     }
 }
 
+/// The ids the request itself named, then the ones its walk added.
+fn joined_ids(own: &[String], walked: &[String]) -> Vec<String> {
+    [own, walked].concat()
+}
+
 /// A deployment as Python spells a `model_list` entry, with its id in `model_info`.
 /// Whether two candidates share an id, which a pick answered by id can't tell apart.
 fn shares_ids(candidates: &[Arc<Deployment>]) -> bool {
@@ -957,6 +966,9 @@ impl RouterHost for PythonRouterHost {
             model: pre.name.to_owned(),
             fallback_depth: pre.fallback_depth,
             retry: pre.retry,
+            excluded_ids: joined_ids(&pre.request.excluded_ids, pre.excluded_ids),
+            skipped_ids: joined_ids(&pre.request.retry_skipped_ids, pre.skipped_ids),
+            target_order: pre.target_order,
         };
         let HostCallResponse::PreRoute(routed) = raised_as_error(call_host(call).await)? else {
             unreachable!("{CHECKED}");
@@ -1032,11 +1044,10 @@ impl RouterHost for PythonRouterHost {
         candidates: Vec<Arc<Deployment>>,
     ) -> Result<CallbackFiltered, Error> {
         let (scope, group) = ctx.scope.wire();
-        let joined = |own: &[String], walked: &[String]| [own, walked].concat();
         let call = HostCall::Select {
             stage: Stage::CallbackFilters {
-                excluded_ids: joined(&ctx.request.excluded_ids, ctx.excluded_ids),
-                skipped_ids: joined(&ctx.request.retry_skipped_ids, ctx.skipped_ids),
+                excluded_ids: joined_ids(&ctx.request.excluded_ids, ctx.excluded_ids),
+                skipped_ids: joined_ids(&ctx.request.retry_skipped_ids, ctx.skipped_ids),
                 target_order: ctx.target_order,
             },
             pool: Vec::new(),

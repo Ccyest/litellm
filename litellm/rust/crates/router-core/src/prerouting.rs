@@ -32,6 +32,14 @@ pub struct PreRoute<'a> {
     pub fallback_depth: u32,
     /// 0 for the first attempt in this group, then the retry number.
     pub retry: u32,
+    /// `_excluded_deployment_ids` a weighted failover hop put on the request, which a custom
+    /// strategy reads as the callback filters do.
+    pub excluded_ids: &'a [String],
+    /// `_retry_skipped_deployment_ids`: the deployments that answered this request a status the
+    /// retry loop does not retry, which the built-in strategies skip.
+    pub skipped_ids: &'a [String],
+    /// `_target_order`: the level an order fallback targets, else the one the request named.
+    pub target_order: Option<i64>,
 }
 
 /// The host's answer to a pre-routing step.
