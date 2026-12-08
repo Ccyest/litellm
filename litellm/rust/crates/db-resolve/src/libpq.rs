@@ -63,21 +63,27 @@ impl LibpqTls {
 /// keys to be written again as `LibpqTls` once the `Tls` the url means is settled. libpq has no
 /// verify-if-offered mode, so such a url settles on the answer of the server its head names, as the pool's
 /// does. A url that carries `sslkey` already speaks libpq's client certificate dialect and keeps its TLS
-/// keys. A host `urlsplit` refuses is refused, since libpq would echo the whole url, password included.
+/// keys. A host `urlsplit` refuses is refused, since libpq would echo the whole url, password included. libpq
+/// reads a `#` as part of the query, so the fragment is dropped. A keyword connection string is libpq's own
+/// format and is left as written.
 pub fn connect_options(url: &str) -> Result<Unsettled, InvalidIpv6Url> {
+    if !url.contains("://") {
+        return Ok(Unsettled {
+            form: Form::AsWritten(url.to_owned()),
+            tls: None,
+        });
+    }
     let parts = DatabaseUrl::parse(url);
     parts.check_host()?;
     let head = canonical_head(&parts.head);
     let Some(query) = parts.query else {
-        let form = match head == parts.head {
-            true => Form::AsWritten(url.to_owned()),
-            false => Form::Respelled {
+        return Ok(Unsettled {
+            form: Form::Respelled {
                 head,
                 query: Vec::new(),
-                fragment: parts.fragment,
             },
-        };
-        return Ok(Unsettled { form, tls: None });
+            tls: None,
+        });
     };
     let client_certificate = query.get(Key::Sslkey).is_some();
     let kept: Vec<(Key, String)> = query
@@ -94,11 +100,7 @@ pub fn connect_options(url: &str) -> Result<Unsettled, InvalidIpv6Url> {
         }
     });
     Ok(Unsettled {
-        form: Form::Respelled {
-            head,
-            query: kept,
-            fragment: parts.fragment,
-        },
+        form: Form::Respelled { head, query: kept },
         tls,
     })
 }
@@ -129,17 +131,12 @@ impl Unsettled {
 
 fn settled(form: Form, tls: Option<LibpqTls>) -> ConnectOptions {
     match form {
-        Form::Respelled {
-            head,
-            query,
-            fragment,
-        } => ConnectOptions(Form::Respelled {
+        Form::Respelled { head, query } => ConnectOptions(Form::Respelled {
             head,
             query: query
                 .into_iter()
                 .chain(tls.into_iter().flat_map(LibpqTls::pairs))
                 .collect(),
-            fragment,
         }),
         form @ Form::AsWritten(_) => ConnectOptions(form),
     }
@@ -151,12 +148,11 @@ pub struct ConnectOptions(Form);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Form {
-    /// A url libpq reads as the operator wrote it.
+    /// A keyword connection string, libpq's own format.
     AsWritten(String),
     Respelled {
         head: String,
         query: Vec<(Key, String)>,
-        fragment: Option<String>,
     },
 }
 
@@ -164,22 +160,15 @@ impl fmt::Display for ConnectOptions {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match &self.0 {
             Form::AsWritten(url) => formatter.write_str(url),
-            Form::Respelled {
-                head,
-                query,
-                fragment,
-            } => {
+            Form::Respelled { head, query } => {
                 formatter.write_str(head)?;
                 let query: Vec<String> = query
                     .iter()
                     .map(|(key, value)| format!("{key}={}", quote(value)))
                     .collect();
-                if !query.is_empty() {
-                    write!(formatter, "?{}", query.join("&"))?;
-                }
-                match fragment {
-                    Some(fragment) => write!(formatter, "#{fragment}"),
-                    None => Ok(()),
+                match query.is_empty() {
+                    true => Ok(()),
+                    false => write!(formatter, "?{}", query.join("&")),
                 }
             }
         }
@@ -264,7 +253,7 @@ mod tests {
     #[rstest]
     #[case::quaint_keys_dropped_and_libpq_keys_kept(
         "postgresql://u@pooler:6543/db?schema=tenant&pgbouncer=true&connection_limit=5&connect_timeout=3&channel_binding=require&options=-c%20statement_timeout%3D5000",
-        "postgresql://u@pooler:6543/db?connect_timeout=3&options=-c%20statement_timeout%3D5000"
+        "postgresql://u@pooler:6543/db?connect_timeout=3&channel_binding=require&options=-c%20statement_timeout%3D5000"
     )]
     #[case::an_unverified_mode_is_passed_on_as_written(
         "postgresql://writer/db?sslmode=allow",
@@ -314,13 +303,13 @@ mod tests {
         "postgresql://writer/db?sslmode=verify-ca&sslcert=/ca.pem&sslaccept=strict",
         "postgresql://writer/db?sslrootcert=%2Fca.pem&sslmode=verify-ca"
     )]
-    #[case::the_fragment_is_kept(
-        "postgresql://writer/db?sslmode=require&sslaccept=strict&sslcert=/ca.pem#tag",
-        "postgresql://writer/db?sslrootcert=%2Fca.pem&sslmode=verify-full#tag"
+    #[case::a_fragment_cannot_add_libpq_keys(
+        "postgresql://writer/db?sslmode=require&sslaccept=strict&sslcert=/ca.pem#tag&sslmode=disable&host=other",
+        "postgresql://writer/db?sslrootcert=%2Fca.pem&sslmode=verify-full"
     )]
-    #[case::a_query_left_empty_is_dropped_before_the_fragment(
-        "postgresql://writer/db?schema=x#frag",
-        "postgresql://writer/db#frag"
+    #[case::the_fragment_of_a_url_without_a_query_is_dropped(
+        "postgresql://writer/db#frag",
+        "postgresql://writer/db"
     )]
     #[case::a_trailing_newline_is_not_part_of_the_query(
         "postgresql://writer/db?sslmode=require\n",
@@ -338,7 +327,6 @@ mod tests {
         "POSTGRES://u@writer/db?connect_timeout=3",
         "postgres://u@writer/db?connect_timeout=3"
     )]
-    #[case::an_empty_query_is_left_alone("postgresql://writer/db?", "postgresql://writer/db?")]
     #[case::a_libpq_root_cert_verifies_what_quaint_verifies(
         "postgresql://writer/db?sslmode=require&sslrootcert=/ca.pem",
         "postgresql://writer/db?sslrootcert=%2Fca.pem&sslmode=verify-full"
@@ -509,5 +497,13 @@ mod tests {
     #[case::no_check("postgresql://writer/db?sslmode=prefer")]
     fn a_url_that_settles_tls_asks_the_server_nothing(#[case] url: &str) {
         libpq_url(url, |_, _| panic!("asked the server for {url}")).unwrap();
+    }
+
+    #[rstest]
+    #[case::separated_by_a_newline("application_name=check\nsslmode=verify-full")]
+    #[case::separated_by_a_tab("host=writer\tsslmode=require")]
+    #[case::with_a_question_mark_in_a_value("host=writer options=a?b")]
+    fn a_keyword_connection_string_is_left_to_libpq(#[case] conninfo: &str) {
+        assert_eq!(libpq_url(conninfo, offers_tls).unwrap(), conninfo);
     }
 }
