@@ -27,11 +27,11 @@ const CLAUDE_CODE: [&str; 2] = ["claude-cli/", "claude-code/"];
 /// The Rust app serves `POST /v1/messages` and nothing else, and not even that when a setting
 /// Python reads only there is on.
 pub(super) fn route(admit: &Admit, request: &Parts) -> Option<Reason> {
-    if request.method != Method::POST
-        || request.uri.path() != MESSAGES
-        || root_path::Settings::from_environment(&admit.environment).auth_route(MESSAGES)
-            != MESSAGES
-    {
+    let path = request.uri.path();
+    // With `SERVER_ROOT_PATH=/v1`, both apps route `/v1/messages` as `/messages`.
+    let root_path_takes_off_v1 =
+        root_path::Settings::from_environment(&admit.environment).route(path) != path;
+    if request.method != Method::POST || path != MESSAGES || root_path_takes_off_v1 {
         return Some(Reason::new(Refused::Route, "unserved_route"));
     }
     if admit
