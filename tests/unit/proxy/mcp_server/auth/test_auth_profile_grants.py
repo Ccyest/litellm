@@ -867,6 +867,7 @@ async def test_personal_key_team_access_check_strips_key_access_groups_and_respe
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     seen_sources: Final[list[UserAPIKeyAuth]] = []  # mutable-ok: records source copies passed to access lookup
+    seen_keyless: Final[list[bool]] = []  # mutable-ok: records keyless_source flag passed to access lookup
 
     async def fake_access(
         auth: UserAPIKeyAuth | None = None,
@@ -874,9 +875,10 @@ async def test_personal_key_team_access_check_strips_key_access_groups_and_respe
         keyless_source: bool = False,
         require_readable_team_policy: bool = False,
     ) -> MCPServerAccess:
-        del keyless_source, require_readable_team_policy
+        del require_readable_team_policy
         assert auth is not None
         seen_sources.append(auth)
+        seen_keyless.append(keyless_source)
         return MCPServerAccess(server_ids=("wiki",), scope="scoped")
 
     team_same_org: Final = _owner_team("t1", {"tickets": "admin", "wiki": "reader"})
@@ -895,12 +897,22 @@ async def test_personal_key_team_access_check_strips_key_access_groups_and_respe
     )
     monkeypatch.setattr(MCPRequestHandler, "get_mcp_server_access", staticmethod(fake_access))
 
-    caller: Final = _personal_caller().model_copy(update={"org_id": "org-a", "access_group_ids": ["grp-tickets"]})
+    key_perm: Final = LiteLLM_ObjectPermissionTable(
+        object_permission_id="perm-key",
+        mcp_servers=["tickets"],
+        mcp_auth_profiles=None,
+    )
+    caller: Final = _personal_caller(key=key_perm).model_copy(
+        update={"org_id": "org-a", "access_group_ids": ["grp-tickets"]}
+    )
 
-    assert await caller_auth_profile_grants(caller) == ({"wiki": "reader"},)
+    assert await caller_auth_profile_grants(caller) == ({}, {"wiki": "reader"})
     assert len(seen_sources) == 1
     assert seen_sources[0].team_id == "t1"
     assert seen_sources[0].access_group_ids is None
+    assert seen_sources[0].object_permission is None
+    assert seen_sources[0].object_permission_id is None
+    assert seen_keyless == [True]
 
 
 @pytest.mark.asyncio
@@ -923,3 +935,32 @@ async def test_personal_key_access_group_on_same_server_conflicts_with_team_prof
     assert await caller_auth_profile_grants(caller) == (
         {"tickets": ConflictingProfileGrant(("default", "team-a-cred")), "wiki": "reader"},
     )
+
+
+@pytest.mark.asyncio
+async def test_personal_key_unreadable_access_group_fails_closed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy.auth import auth_checks
+
+    strict_flags: Final[list[bool]] = []  # mutable-ok: records strict_errors passed to access-group lookup
+
+    async def failing_groups(*, strict_errors: bool = False, **_kwargs: object) -> list[str]:
+        strict_flags.append(strict_errors)
+        raise RuntimeError("cache/db unavailable")
+
+    _install_personal_key_teams(
+        monkeypatch,
+        PersonalKeyOwnerTeams(
+            teams=(_owner_team("t1", {"tickets": "team-a-cred"}),),
+            unreadable=False,
+            withheld=(),
+        ),
+        team_server_access={"t1": MCPServerAccess(server_ids=("tickets",), scope="scoped")},
+    )
+    monkeypatch.setattr(auth_checks, "get_mcp_server_ids_from_access_groups", failing_groups)
+
+    caller: Final = _personal_caller().model_copy(update={"access_group_ids": ["grp-tickets"]})
+
+    assert await caller_auth_profile_grants(caller) == UnreadableGrants()
+    assert strict_flags == [True]

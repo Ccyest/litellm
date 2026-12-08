@@ -134,13 +134,19 @@ async def _personal_key_team_grants(caller: UserAPIKeyAuth) -> ProfileGrants | N
             update={
                 "team_id": team.team_id,
                 "org_id": caller.org_id or team.organization_id,
+                "object_permission": None,
+                "object_permission_id": None,
                 "access_group_ids": None,
                 "team_metadata": TypeAdapter(Mapping[str, object]).validate_python(
                     team.model_dump().get("metadata") or {}
                 ),
             }
         )
-        access = await MCPRequestHandler.get_mcp_server_access(source, require_readable_team_policy=True)
+        access = await MCPRequestHandler.get_mcp_server_access(
+            source,
+            keyless_source=True,
+            require_readable_team_policy=True,
+        )
         admitted = candidate_servers.intersection(access.server_ids)
         if not admitted:
             continue
@@ -158,6 +164,7 @@ async def _personal_key_team_grants(caller: UserAPIKeyAuth) -> ProfileGrants | N
             user_api_key_cache=user_api_key_cache,
             proxy_logging_obj=proxy_logging_obj,
             check_db_only=bool(caller.requires_fresh_policy),
+            strict_errors=True,
         )
         key_group_servers: Final = admitted_by_teams.intersection(
             global_mcp_server_manager.expand_permission_list(raw_group_servers) if raw_group_servers else ()
