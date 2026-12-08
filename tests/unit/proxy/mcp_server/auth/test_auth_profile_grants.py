@@ -15,14 +15,15 @@ from litellm.proxy._types import (
     LiteLLM_TeamTableCachedObj,
     UserAPIKeyAuth,
 )
-from litellm.proxy.auth.auth_checks import get_key_object
+from litellm.proxy.auth.auth_checks import PersonalKeyOwnerTeams, get_key_object
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.db.db_lookup_gate import db_lookup_stall_tracker
+from litellm.proxy.mcp_server.auth import auth_profile_grants
 from litellm.proxy.mcp_server.auth.auth_profile_grants import caller_auth_profile_grants
 from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import MCPRequestHandler
 from litellm.redis.stores.auth_cache import AuthObject
 from litellm.types.agents import AgentResponse
-from litellm.types.mcp_server.auth_profile_grants import UnreadableGrants
+from litellm.types.mcp_server.auth_profile_grants import ConflictingProfileGrant, ProfileGrants, UnreadableGrants
 from litellm.types.proxy.agent_identity import ManagedAgentContext
 from tests.unit.proxy.rust_auth_stores import (
     FakeKeyStore,
@@ -612,3 +613,141 @@ async def test_a_key_served_from_the_cache_needs_no_grant_query(
     cached: Final = await get_key_object("hashed-key", proxy_server.prisma_client, proxy_server.user_api_key_cache)
     assert await caller_auth_profile_grants(cached.model_copy(update={"team_id": None})) == (grants or {},)
     assert rows.lookups == [("perm-key", False)]
+
+
+def _owner_team(
+    team_id: str,
+    grants: Mapping[str, str] | None = None,
+    *,
+    permission_id: str | None = None,
+    unreadable_permission: bool = False,
+) -> LiteLLM_TeamTableCachedObj:
+    perm_id: Final = permission_id or f"perm-{team_id}"
+    perm: Final = None if unreadable_permission else _permission(perm_id, grants)
+    return LiteLLM_TeamTableCachedObj(
+        team_id=team_id,
+        object_permission_id=perm_id if (grants is not None or unreadable_permission or permission_id) else None,
+        object_permission=perm if (grants is not None or permission_id) else None,
+    )
+
+
+def _personal_caller(
+    *,
+    key: LiteLLM_ObjectPermissionTable | None = None,
+    user_id: str = "owner-1",
+) -> UserAPIKeyAuth:
+    return _caller(key=key, team_id=None).model_copy(update={"user_id": user_id})
+
+
+def _install_personal_key_teams(
+    monkeypatch: pytest.MonkeyPatch,
+    status: PersonalKeyOwnerTeams,
+    *,
+    enabled: bool = True,
+) -> None:
+    monkeypatch.setattr(proxy_server, "prisma_client", SimpleNamespace(db=object()))
+    monkeypatch.setattr(proxy_server, "user_api_key_cache", UserApiKeyCache())
+    monkeypatch.setattr(proxy_server, "proxy_logging_obj", object())
+    monkeypatch.setattr(auth_profile_grants, "personal_key_inherits_team_grants", lambda _caller: enabled)
+    monkeypatch.setattr(
+        auth_profile_grants,
+        "personal_key_owner_teams_with_status",
+        AsyncMock(return_value=status),
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("teams", "expected"),
+    [
+        pytest.param((), (), id="no-owner-teams"),
+        pytest.param(
+            (_owner_team("t1", {"tickets": "bots"}),),
+            ({"tickets": "bots"},),
+            id="single-owner-team",
+        ),
+        pytest.param(
+            (_owner_team("t1", {"tickets": "bots"}), _owner_team("t2", {"wiki": "reader"})),
+            ({"tickets": "bots", "wiki": "reader"},),
+            id="disjoint-servers-across-owner-teams",
+        ),
+        pytest.param(
+            (_owner_team("t1", {"tickets": "bots"}), _owner_team("t2", {"tickets": "BOTS"})),
+            ({"tickets": "bots"},),
+            id="unanimous-case-insensitive-agreement",
+        ),
+        pytest.param(
+            (
+                _owner_team("t1", {"tickets": "ops", "wiki": "reader"}),
+                _owner_team("t2", {"tickets": "bots", "wiki": "reader"}),
+            ),
+            ({"tickets": ConflictingProfileGrant(("bots", "ops")), "wiki": "reader"},),
+            id="conflicting-peer-teams-isolated-per-server",
+        ),
+        pytest.param(
+            (_owner_team("t1", {"tickets": "bots"}), _owner_team("t2", {"tickets": "default"})),
+            ({"tickets": ConflictingProfileGrant(("bots", "default"))},),
+            id="named-profile-vs-explicit-default-conflicts",
+        ),
+    ],
+)
+async def test_personal_key_inherits_owner_team_profile_grants(
+    monkeypatch: pytest.MonkeyPatch,
+    teams: tuple[LiteLLM_TeamTableCachedObj, ...],
+    expected: tuple[ProfileGrants, ...],
+) -> None:
+    _install_personal_key_teams(monkeypatch, PersonalKeyOwnerTeams(teams=teams, unreadable=False, withheld=()))
+
+    assert await caller_auth_profile_grants(_personal_caller()) == expected
+
+
+@pytest.mark.asyncio
+async def test_personal_key_skips_owner_teams_when_feature_flag_is_off(monkeypatch: pytest.MonkeyPatch) -> None:
+    _install_personal_key_teams(
+        monkeypatch,
+        PersonalKeyOwnerTeams(teams=(_owner_team("t1", {"tickets": "bots"}),), unreadable=False, withheld=()),
+        enabled=False,
+    )
+
+    assert await caller_auth_profile_grants(_personal_caller()) == ()
+
+
+@pytest.mark.asyncio
+async def test_personal_key_own_grant_outranks_inherited_owner_teams(monkeypatch: pytest.MonkeyPatch) -> None:
+    _install_personal_key_teams(
+        monkeypatch,
+        PersonalKeyOwnerTeams(
+            teams=(_owner_team("t1", {"tickets": "bots"}), _owner_team("t2", {"tickets": "ops"})),
+            unreadable=False,
+            withheld=(),
+        ),
+    )
+    key: Final = _permission("perm-key", {"tickets": "key-prof"})
+
+    assert await caller_auth_profile_grants(_personal_caller(key=key)) == (
+        {"tickets": "key-prof"},
+        {"tickets": ConflictingProfileGrant(("bots", "ops"))},
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "status",
+    [
+        pytest.param(PersonalKeyOwnerTeams(teams=(), unreadable=True, withheld=()), id="owner-team-lookup-unreadable"),
+        pytest.param(
+            PersonalKeyOwnerTeams(
+                teams=(_owner_team("t1", {"tickets": "bots"}), _owner_team("t2", unreadable_permission=True)),
+                unreadable=False,
+                withheld=(),
+            ),
+            id="one-owner-team-permission-unreadable",
+        ),
+    ],
+)
+async def test_personal_key_fails_closed_when_any_owner_team_grant_is_unreadable(
+    monkeypatch: pytest.MonkeyPatch, status: PersonalKeyOwnerTeams
+) -> None:
+    _install_personal_key_teams(monkeypatch, status)
+
+    assert await caller_auth_profile_grants(_personal_caller()) == UnreadableGrants()

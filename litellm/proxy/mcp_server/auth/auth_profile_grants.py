@@ -5,10 +5,21 @@ from typing import Final, TypeAlias
 from litellm._logging import verbose_proxy_logger
 from litellm.models.object_permission import LiteLLM_ObjectPermissionTable, StoredProfileGrantError
 from litellm.proxy._types import UI_TEAM_ID, LiteLLM_TeamTable, SpecialMCPServerNames, UserAPIKeyAuth
-from litellm.proxy.auth.auth_checks import TeamNotFoundError, get_object_permission
+from litellm.proxy.auth.auth_checks import (
+    TeamNotFoundError,
+    get_object_permission,
+    personal_key_inherits_team_grants,
+    personal_key_owner_teams_with_status,
+)
 from litellm.proxy.auth.jwt import ClaimReading
 from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import MCPRequestHandler, is_mcp_admitted_user_subject
-from litellm.types.mcp_server.auth_profile_grants import ProfileGrants, UnreadableGrants
+from litellm.types.mcp_server.auth_profile import profile_id_key
+from litellm.types.mcp_server.auth_profile_grants import (
+    ConflictingProfileGrant,
+    ProfileGrant,
+    ProfileGrants,
+    UnreadableGrants,
+)
 
 
 def _is_unreadable(link: str | None, permission: LiteLLM_ObjectPermissionTable | None) -> bool:
@@ -58,6 +69,60 @@ def _team_permission(team: LiteLLM_TeamTable) -> LiteLLM_ObjectPermissionTable |
     return LiteLLM_ObjectPermissionTable(object_permission_id=team.object_permission_id)
 
 
+def _merge_peer_team_grants(team_grants: Sequence[ProfileGrants]) -> ProfileGrants:
+    """Merge profile grants from peer owner teams with no precedence between them.
+
+    Unanimous entries (ignoring profile-id case) resolve to that profile; disagreeing
+    entries for the same server become a ConflictingProfileGrant so selection fails
+    closed unless a higher-precedence carrier (agent or key) overrides it.
+    """
+    by_server: Final[dict[str, dict[str, str]]] = {}  # mutable-ok: accumulates per-server profile ids
+    for grant_map in team_grants:
+        for server_id, grant in grant_map.items():
+            seen = by_server.setdefault(server_id, {})
+            profile_ids = grant.profile_ids if isinstance(grant, ConflictingProfileGrant) else (grant,)
+            for profile_id in profile_ids:
+                seen.setdefault(profile_id_key(profile_id), profile_id)
+    merged: Final[dict[str, ProfileGrant]] = {}  # mutable-ok: frozen immediately below
+    for server_id, profiles in by_server.items():
+        if len(profiles) == 1:
+            merged[server_id] = next(iter(profiles.values()))
+        else:
+            merged[server_id] = ConflictingProfileGrant(tuple(sorted(profiles.values(), key=profile_id_key)))
+    return MappingProxyType(merged)
+
+
+async def _personal_key_team_grants(caller: UserAPIKeyAuth) -> ProfileGrants | None | UnreadableGrants:
+    from litellm.proxy.proxy_server import prisma_client, proxy_logging_obj, user_api_key_cache
+
+    if prisma_client is None or getattr(prisma_client, "db", None) is None:
+        return None
+    status: Final = await personal_key_owner_teams_with_status(
+        valid_token=caller,
+        prisma_client=prisma_client,
+        user_api_key_cache=user_api_key_cache,
+        proxy_logging_obj=proxy_logging_obj,
+        check_db_only=bool(caller.requires_fresh_policy),
+    )
+    if status.unreadable:
+        return UnreadableGrants()
+    permissions: Final[list[LiteLLM_ObjectPermissionTable]] = []  # mutable-ok: collects readable team permissions
+    for team in status.teams:
+        perm = _team_permission(team)
+        if _is_unreadable(team.object_permission_id, perm):
+            return UnreadableGrants()
+        if perm is not None:
+            permissions.append(perm)
+    if not permissions:
+        return None
+    grants: Final = [await _stored_grants(perm, fresh=caller.requires_fresh_policy) for perm in permissions]
+    readable: Final = tuple(grant for grant in grants if not isinstance(grant, UnreadableGrants))
+    if len(readable) != len(grants):
+        return UnreadableGrants()
+    merged: Final = _merge_peer_team_grants(readable)
+    return merged if merged else None
+
+
 async def _with_grant_column(permission_id: str, *, fresh: bool) -> LiteLLM_ObjectPermissionTable | None:
     from litellm.proxy.proxy_server import prisma_client, user_api_key_cache
 
@@ -102,10 +167,21 @@ async def caller_auth_profile_grants(caller: UserAPIKeyAuth | None) -> tuple[Pro
         team_permission: Final = _team_permission(team) if team is not None else None
         if team is not None and _is_unreadable(team.object_permission_id, team_permission):
             return UnreadableGrants()
+        inherited_team_grants: Final = (
+            await _personal_key_team_grants(caller)
+            if not admitted_subject
+            and not caller.is_session_token
+            and not _inherits_one_team(caller)
+            and personal_key_inherits_team_grants(caller)
+            else None
+        )
+        if isinstance(inherited_team_grants, UnreadableGrants):
+            return UnreadableGrants()
         carriers: Final = tuple(found for found in (await _agent_permission(caller), key, team_permission) if found)
         grants: Final = [await _stored_grants(carrier, fresh=caller.requires_fresh_policy) for carrier in carriers]
         readable: Final = tuple(grant for grant in grants if not isinstance(grant, UnreadableGrants))
-        return readable if len(readable) == len(grants) else UnreadableGrants()
+        all_grants: Final = (*readable, inherited_team_grants) if inherited_team_grants is not None else readable
+        return all_grants if len(readable) == len(grants) else UnreadableGrants()
     except Exception as exc:  # noqa: BLE001  # store and cache backends can raise different read failures
         verbose_proxy_logger.warning("Could not read MCP auth profile grants (%s)", type(exc).__name__)
         verbose_proxy_logger.debug("MCP auth profile grant read failure", exc_info=True)
