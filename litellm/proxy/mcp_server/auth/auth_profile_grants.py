@@ -128,6 +128,7 @@ async def _personal_key_team_grants(caller: UserAPIKeyAuth) -> ProfileGrants | N
     if not candidate_servers:
         return None
     team_grants: Final[list[ProfileGrants]] = []  # mutable-ok: collects per-team effective grants for admitted servers
+    admitted_by_teams: Final[set[str]] = set()  # mutable-ok: team-admitted servers
     for team, grant in per_team_grants:
         source = caller.model_copy(
             update={
@@ -140,16 +141,29 @@ async def _personal_key_team_grants(caller: UserAPIKeyAuth) -> ProfileGrants | N
             }
         )
         access = await MCPRequestHandler.get_mcp_server_access(source, require_readable_team_policy=True)
-        admitted = (
-            candidate_servers.intersection(grant.keys())
-            if access.scope == "unscoped"
-            else candidate_servers.intersection(access.server_ids)
-        )
+        admitted = candidate_servers.intersection(access.server_ids)
         if not admitted:
             continue
+        admitted_by_teams.update(admitted)
         team_grants.append(MappingProxyType({sid: grant.get(sid, RESERVED_PROFILE_ID) for sid in admitted}))
     if not team_grants:
         return None
+    if caller.access_group_ids:
+        from litellm.proxy.auth.auth_checks import get_mcp_server_ids_from_access_groups
+        from litellm.proxy.mcp_server.mcp_server_manager import global_mcp_server_manager
+
+        raw_group_servers: Final = await get_mcp_server_ids_from_access_groups(
+            access_group_ids=caller.access_group_ids,
+            prisma_client=prisma_client,
+            user_api_key_cache=user_api_key_cache,
+            proxy_logging_obj=proxy_logging_obj,
+            check_db_only=bool(caller.requires_fresh_policy),
+        )
+        key_group_servers: Final = admitted_by_teams.intersection(
+            global_mcp_server_manager.expand_permission_list(raw_group_servers) if raw_group_servers else ()
+        )
+        if key_group_servers:
+            team_grants.append(MappingProxyType({sid: RESERVED_PROFILE_ID for sid in key_group_servers}))
     merged: Final = _merge_peer_team_grants(team_grants)
     return merged if merged else None
 

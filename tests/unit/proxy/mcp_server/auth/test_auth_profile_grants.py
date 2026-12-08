@@ -645,7 +645,10 @@ def _install_personal_key_teams(
     *,
     enabled: bool = True,
     team_server_access: Mapping[str, MCPServerAccess] | None = None,
+    key_access_group_servers: tuple[str, ...] = (),
 ) -> None:
+    from litellm.proxy.auth import auth_checks
+
     monkeypatch.setattr(proxy_server, "prisma_client", SimpleNamespace(db=object()))
     monkeypatch.setattr(proxy_server, "user_api_key_cache", UserApiKeyCache())
     monkeypatch.setattr(proxy_server, "proxy_logging_obj", object())
@@ -655,6 +658,20 @@ def _install_personal_key_teams(
         "personal_key_owner_teams_with_status",
         AsyncMock(return_value=status),
     )
+    monkeypatch.setattr(
+        auth_checks,
+        "get_mcp_server_ids_from_access_groups",
+        AsyncMock(return_value=list(key_access_group_servers)),
+    )
+    default_access: Final[dict[str, MCPServerAccess]] = {}  # mutable-ok: maps each fixture team to its granted servers
+    for team in status.teams:
+        perm = team.object_permission
+        profiles = perm.mcp_auth_profiles if perm is not None and isinstance(perm.mcp_auth_profiles, Mapping) else {}
+        default_access[team.team_id] = (
+            MCPServerAccess(server_ids=tuple(profiles.keys()), scope="scoped")
+            if profiles
+            else MCPServerAccess(server_ids=(), scope="unscoped")
+        )
 
     async def _access(
         source: UserAPIKeyAuth | None = None,
@@ -663,8 +680,10 @@ def _install_personal_key_teams(
         require_readable_team_policy: bool = False,
     ) -> MCPServerAccess:
         del keyless_source, require_readable_team_policy
-        if team_server_access is None or source is None or source.team_id is None:
+        if source is None or source.team_id is None:
             return MCPServerAccess(server_ids=(), scope="unscoped")
+        if team_server_access is None:
+            return default_access.get(source.team_id, MCPServerAccess(server_ids=(), scope="unscoped"))
         return team_server_access.get(source.team_id, MCPServerAccess(server_ids=(), scope="scoped"))
 
     monkeypatch.setattr(MCPRequestHandler, "get_mcp_server_access", staticmethod(_access))
@@ -728,6 +747,12 @@ def _install_personal_key_teams(
             },
             ({"tickets": "bots"},),
             id="unscoped-peer-team-without-profile-does-not-create-false-conflict",
+        ),
+        pytest.param(
+            (_owner_team("t1", {"tickets": "bots"}),),
+            {"t1": MCPServerAccess(server_ids=(), scope="unscoped")},
+            (),
+            id="unscoped-team-with-stale-profile-does-not-activate-on-open-server",
         ),
     ],
 )
@@ -876,3 +901,25 @@ async def test_personal_key_team_access_check_strips_key_access_groups_and_respe
     assert len(seen_sources) == 1
     assert seen_sources[0].team_id == "t1"
     assert seen_sources[0].access_group_ids is None
+
+
+@pytest.mark.asyncio
+async def test_personal_key_access_group_on_same_server_conflicts_with_team_profile(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _install_personal_key_teams(
+        monkeypatch,
+        PersonalKeyOwnerTeams(
+            teams=(_owner_team("t1", {"tickets": "team-a-cred", "wiki": "reader"}),),
+            unreadable=False,
+            withheld=(),
+        ),
+        team_server_access={"t1": MCPServerAccess(server_ids=("tickets", "wiki"), scope="scoped")},
+        key_access_group_servers=("tickets",),
+    )
+
+    caller: Final = _personal_caller().model_copy(update={"access_group_ids": ["grp-tickets"]})
+
+    assert await caller_auth_profile_grants(caller) == (
+        {"tickets": ConflictingProfileGrant(("default", "team-a-cred")), "wiki": "reader"},
+    )
