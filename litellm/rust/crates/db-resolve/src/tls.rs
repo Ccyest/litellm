@@ -130,7 +130,7 @@ impl Tls {
             Roots::System => Check::ChainAndHost,
             Roots::File(_) => libpq_check.unwrap_or(Check::ChainAndHost),
         };
-        let verify = strict.then_some(Verify { check, roots });
+        let verify = (strict && mode != SslModeText::Disable).then_some(Verify { check, roots });
         match when(mode, verify.is_some()) {
             None => Self::Off,
             Some(when) => Self::On { when, verify },
