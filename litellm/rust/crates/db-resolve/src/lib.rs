@@ -1,8 +1,10 @@
+mod database_url;
 mod endpoint;
 mod error;
 mod identity;
 mod location;
 mod probe;
+pub mod quaint;
 mod query;
 mod settings;
 mod tls;

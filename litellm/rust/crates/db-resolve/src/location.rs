@@ -15,7 +15,7 @@ pub const WRITER_URL: &str = "DATABASE_URL";
 pub const REPLICA_URL: &str = "DATABASE_URL_READ_REPLICA";
 const PREFIX: &str = "DATABASE_";
 const REPLICA_SUFFIX: &str = "_READ_REPLICA";
-const DEFAULT_PORT: u16 = 5432;
+pub(crate) const DEFAULT_PORT: u16 = 5432;
 const DEFAULT_DATABASE: &str = "postgres";
 
 #[derive(Clone, Debug, PartialEq)]
