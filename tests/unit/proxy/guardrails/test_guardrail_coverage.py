@@ -982,3 +982,113 @@ async def test_google_text_moderation_still_blocks_conversations(
 
     assert exc_info.value.status_code == 400
     assert guard.client.moderated_texts == ["stocks"]
+
+async def _text_hooks_inspected(
+    call_type: str,
+    monkeypatch: pytest.MonkeyPatch,
+    data: dict[str, object] | None = None,
+) -> tuple[bool, bool]:
+    from litellm.enterprise.enterprise_hooks.banned_keywords import ENTERPRISE_BannedKeywords
+    from litellm.proxy.hooks.azure_content_safety import PROXY_AzureContentSafety
+
+    monkeypatch.setattr("litellm.banned_keywords_list", ["forbidden"], raising=False)
+    payload: Final = (
+        dict(data)
+        if data is not None
+        else {"messages": [{"role": "user", "content": [{"type": "text", "text": "forbidden"}]}]}
+    )
+    try:
+        await ENTERPRISE_BannedKeywords().async_pre_call_hook(
+            user_api_key_dict=UserAPIKeyAuth(api_key="hashed", user_id="u"),
+            cache=DualCache(),
+            data=payload,
+            call_type=call_type,
+        )
+    except HTTPException:
+        keyword_refused: Final = True
+    else:
+        keyword_refused: Final = False
+    azure: Final = PROXY_AzureContentSafety.__new__(PROXY_AzureContentSafety)
+    azure.test_violation = AsyncMock()
+    await azure.async_pre_call_hook(
+        user_api_key_dict=UserAPIKeyAuth(api_key="hashed", user_id="u"),
+        cache=DualCache(),
+        data=payload,
+        call_type=call_type,
+    )
+    return keyword_refused, azure.test_violation.await_count > 0
+
+
+@pytest.mark.asyncio
+async def test_text_guardrails_inspect_anthropic_system_and_responses_instructions(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "text_guardrail_scan_scope", "request", raising=False)
+
+    system_result: Final = await _text_hooks_inspected(
+        "anthropic_messages",
+        monkeypatch,
+        data={"system": "forbidden", "messages": [{"role": "user", "content": "hello"}]},
+    )
+    instructions_result: Final = await _text_hooks_inspected(
+        "acompact_responses",
+        monkeypatch,
+        data={"instructions": "forbidden", "input": "hello"},
+    )
+
+    assert system_result == (True, True)
+    assert instructions_result == (True, True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "tool_result_content",
+    [
+        "forbidden",
+        [{"type": "text", "text": "forbidden"}],
+    ],
+)
+async def test_text_guardrails_inspect_anthropic_tool_result_content(
+    monkeypatch: pytest.MonkeyPatch,
+    tool_result_content: object,
+) -> None:
+    monkeypatch.setattr(litellm, "text_guardrail_scan_scope", "request", raising=False)
+
+    result: Final = await _text_hooks_inspected(
+        "anthropic_messages",
+        monkeypatch,
+        data={
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": tool_result_content}],
+                }
+            ]
+        },
+    )
+
+    assert result == (True, True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("call_type", "scope", "inspected"),
+    [
+        ("anthropic_messages", "request", True),
+        ("responses", "request", True),
+        ("acompact_responses", "request", True),
+        ("acompletion", "request", True),
+        ("aembedding", "request", False),
+        ("anthropic_messages", "messages", False),
+        ("responses", "messages", False),
+        ("acompact_responses", "messages", False),
+        ("acompletion", "messages", True),
+        ("aresponses", "messages", True),
+    ],
+)
+async def test_text_guardrails_inspect_messages_on_each_text_route_for_the_scope(
+    monkeypatch: pytest.MonkeyPatch, call_type: str, scope: str, inspected: bool
+) -> None:
+    monkeypatch.setattr(litellm, "text_guardrail_scan_scope", scope, raising=False)
+
+    assert await _text_hooks_inspected(call_type, monkeypatch) == (inspected, inspected)
