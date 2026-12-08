@@ -1128,9 +1128,10 @@ def test_bundle_without_the_servers_root_is_passed_through_unchanged(rds_like_pk
     assert ("sslcert", str(rds_like_pki.wrong_bundle)) in _params(translated)
 
 
-def test_pgbouncer_keeps_every_root_of_a_bundle_since_its_ca_file_holds_many(rds_like_pki: _RdsLikePki):
+@pytest.mark.parametrize("ca_key", ["sslrootcert", "sslcert"])
+def test_pgbouncer_keeps_every_root_of_a_bundle_since_its_ca_file_holds_many(rds_like_pki: _RdsLikePki, ca_key: str):
     plan: Final = plan_pgbouncer(
-        f"postgresql://u@localhost:{rds_like_pki.port}/litellm_db?sslmode=verify-full&sslrootcert={rds_like_pki.bundle}",
+        f"postgresql://u@localhost:{rds_like_pki.port}/litellm_db?sslmode=verify-full&{ca_key}={rds_like_pki.bundle}",
         PgBouncerSettings(enabled=True),
         Path("/run/pgb"),
         None,
