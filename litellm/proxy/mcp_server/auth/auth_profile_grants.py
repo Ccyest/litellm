@@ -134,20 +134,24 @@ async def _personal_key_team_grants(caller: UserAPIKeyAuth) -> ProfileGrants | N
             update={
                 "team_id": team.team_id,
                 "org_id": caller.org_id or team.organization_id,
-                "object_permission": None,
-                "object_permission_id": None,
                 "access_group_ids": None,
                 "team_metadata": TypeAdapter(Mapping[str, object]).validate_python(
                     team.model_dump().get("metadata") or {}
                 ),
             }
         )
+        team_own_servers = await MCPRequestHandler._get_allowed_mcp_servers_for_policy(  # pyright: ignore[reportPrivateUsage]  # reuse team-only server grant lookup
+            source,
+            require_readable_policy=True,
+        )
+        team_candidates = candidate_servers.intersection(team_own_servers)
+        if not team_candidates:
+            continue
         access = await MCPRequestHandler.get_mcp_server_access(
             source,
-            keyless_source=True,
             require_readable_team_policy=True,
         )
-        admitted = candidate_servers.intersection(access.server_ids)
+        admitted = team_candidates.intersection(access.server_ids)
         if not admitted:
             continue
         admitted_by_teams.update(admitted)

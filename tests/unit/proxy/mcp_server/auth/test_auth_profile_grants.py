@@ -686,6 +686,22 @@ def _install_personal_key_teams(
             return default_access.get(source.team_id, MCPServerAccess(server_ids=(), scope="unscoped"))
         return team_server_access.get(source.team_id, MCPServerAccess(server_ids=(), scope="scoped"))
 
+    async def _team_policy(
+        source: UserAPIKeyAuth | None = None,
+        *,
+        require_readable_policy: bool = False,
+    ) -> list[str]:
+        del require_readable_policy
+        if source is None or source.team_id is None:
+            return []
+        access = (
+            default_access.get(source.team_id, MCPServerAccess(server_ids=(), scope="unscoped"))
+            if team_server_access is None
+            else team_server_access.get(source.team_id, MCPServerAccess(server_ids=(), scope="scoped"))
+        )
+        return list(access.server_ids)
+
+    monkeypatch.setattr(MCPRequestHandler, "_get_allowed_mcp_servers_for_policy", staticmethod(_team_policy))
     monkeypatch.setattr(MCPRequestHandler, "get_mcp_server_access", staticmethod(_access))
 
 
@@ -910,9 +926,8 @@ async def test_personal_key_team_access_check_strips_key_access_groups_and_respe
     assert len(seen_sources) == 1
     assert seen_sources[0].team_id == "t1"
     assert seen_sources[0].access_group_ids is None
-    assert seen_sources[0].object_permission is None
-    assert seen_sources[0].object_permission_id is None
-    assert seen_keyless == [True]
+    assert seen_sources[0].object_permission_id == "perm-key"
+    assert seen_keyless == [False]
 
 
 @pytest.mark.asyncio
@@ -964,3 +979,25 @@ async def test_personal_key_unreadable_access_group_fails_closed(
 
     assert await caller_auth_profile_grants(caller) == UnreadableGrants()
     assert strict_flags == [True]
+
+
+@pytest.mark.asyncio
+async def test_personal_key_revoked_team_profile_not_activated_by_key_or_org_access(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _install_personal_key_teams(
+        monkeypatch,
+        PersonalKeyOwnerTeams(
+            teams=(_owner_team("t1", {"tickets": "revoked-team-cred"}),),
+            unreadable=False,
+            withheld=(),
+        ),
+        team_server_access={"t1": MCPServerAccess(server_ids=("tickets",), scope="scoped")},
+    )
+    monkeypatch.setattr(
+        MCPRequestHandler,
+        "_get_allowed_mcp_servers_for_policy",
+        staticmethod(AsyncMock(return_value=[])),
+    )
+
+    assert await caller_auth_profile_grants(_personal_caller()) == ()
