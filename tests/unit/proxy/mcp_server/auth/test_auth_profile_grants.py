@@ -20,7 +20,7 @@ from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.db.db_lookup_gate import db_lookup_stall_tracker
 from litellm.proxy.mcp_server.auth import auth_profile_grants
 from litellm.proxy.mcp_server.auth.auth_profile_grants import caller_auth_profile_grants
-from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import MCPRequestHandler
+from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import MCPRequestHandler, MCPServerAccess
 from litellm.redis.stores.auth_cache import AuthObject
 from litellm.types.agents import AgentResponse
 from litellm.types.mcp_server.auth_profile_grants import ConflictingProfileGrant, ProfileGrants, UnreadableGrants
@@ -644,6 +644,7 @@ def _install_personal_key_teams(
     status: PersonalKeyOwnerTeams,
     *,
     enabled: bool = True,
+    team_server_access: Mapping[str, MCPServerAccess] | None = None,
 ) -> None:
     monkeypatch.setattr(proxy_server, "prisma_client", SimpleNamespace(db=object()))
     monkeypatch.setattr(proxy_server, "user_api_key_cache", UserApiKeyCache())
@@ -655,24 +656,43 @@ def _install_personal_key_teams(
         AsyncMock(return_value=status),
     )
 
+    async def _access(
+        source: UserAPIKeyAuth | None = None,
+        *,
+        keyless_source: bool = False,
+        require_readable_team_policy: bool = False,
+    ) -> MCPServerAccess:
+        del keyless_source, require_readable_team_policy
+        if team_server_access is None or source is None or source.team_id is None:
+            return MCPServerAccess(server_ids=(), scope="unscoped")
+        return team_server_access.get(source.team_id, MCPServerAccess(server_ids=(), scope="scoped"))
+
+    monkeypatch.setattr(MCPRequestHandler, "get_mcp_server_access", staticmethod(_access))
+
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("teams", "expected"),
+    ("teams", "team_server_access", "expected"),
     [
-        pytest.param((), (), id="no-owner-teams"),
+        pytest.param((), None, (), id="no-owner-teams"),
         pytest.param(
             (_owner_team("t1", {"tickets": "bots"}),),
+            None,
             ({"tickets": "bots"},),
             id="single-owner-team",
         ),
         pytest.param(
             (_owner_team("t1", {"tickets": "bots"}), _owner_team("t2", {"wiki": "reader"})),
+            {
+                "t1": MCPServerAccess(server_ids=("tickets",), scope="scoped"),
+                "t2": MCPServerAccess(server_ids=("wiki",), scope="scoped"),
+            },
             ({"tickets": "bots", "wiki": "reader"},),
             id="disjoint-servers-across-owner-teams",
         ),
         pytest.param(
             (_owner_team("t1", {"tickets": "bots"}), _owner_team("t2", {"tickets": "BOTS"})),
+            None,
             ({"tickets": "bots"},),
             id="unanimous-case-insensitive-agreement",
         ),
@@ -681,22 +701,38 @@ def _install_personal_key_teams(
                 _owner_team("t1", {"tickets": "ops", "wiki": "reader"}),
                 _owner_team("t2", {"tickets": "bots", "wiki": "reader"}),
             ),
+            None,
             ({"tickets": ConflictingProfileGrant(("bots", "ops")), "wiki": "reader"},),
             id="conflicting-peer-teams-isolated-per-server",
         ),
         pytest.param(
             (_owner_team("t1", {"tickets": "bots"}), _owner_team("t2", {"tickets": "default"})),
+            None,
             ({"tickets": ConflictingProfileGrant(("bots", "default"))},),
             id="named-profile-vs-explicit-default-conflicts",
+        ),
+        pytest.param(
+            (_owner_team("t1", {"tickets": "bots"}), _owner_team("t2", None)),
+            {
+                "t1": MCPServerAccess(server_ids=("tickets",), scope="scoped"),
+                "t2": MCPServerAccess(server_ids=("tickets",), scope="scoped"),
+            },
+            ({"tickets": ConflictingProfileGrant(("bots", "default"))},),
+            id="named-profile-vs-implicit-default-peer-team-conflicts",
         ),
     ],
 )
 async def test_personal_key_inherits_owner_team_profile_grants(
     monkeypatch: pytest.MonkeyPatch,
     teams: tuple[LiteLLM_TeamTableCachedObj, ...],
+    team_server_access: Mapping[str, MCPServerAccess] | None,
     expected: tuple[ProfileGrants, ...],
 ) -> None:
-    _install_personal_key_teams(monkeypatch, PersonalKeyOwnerTeams(teams=teams, unreadable=False, withheld=()))
+    _install_personal_key_teams(
+        monkeypatch,
+        PersonalKeyOwnerTeams(teams=teams, unreadable=False, withheld=()),
+        team_server_access=team_server_access,
+    )
 
     assert await caller_auth_profile_grants(_personal_caller()) == expected
 
@@ -751,3 +787,42 @@ async def test_personal_key_fails_closed_when_any_owner_team_grant_is_unreadable
     _install_personal_key_teams(monkeypatch, status)
 
     assert await caller_auth_profile_grants(_personal_caller()) == UnreadableGrants()
+
+
+@pytest.mark.asyncio
+async def test_personal_key_ignores_profile_grants_from_teams_without_access_to_that_server(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _install_personal_key_teams(
+        monkeypatch,
+        PersonalKeyOwnerTeams(
+            teams=(
+                _owner_team("t1", {"tickets": "bots"}),
+                _owner_team("t2", {"tickets": "team2-admin", "wiki": "reader"}),
+            ),
+            unreadable=False,
+            withheld=(),
+        ),
+        team_server_access={
+            "t1": MCPServerAccess(server_ids=("tickets",), scope="scoped"),
+            "t2": MCPServerAccess(server_ids=("wiki",), scope="scoped"),
+        },
+    )
+
+    assert await caller_auth_profile_grants(_personal_caller()) == ({"tickets": "bots", "wiki": "reader"},)
+
+
+@pytest.mark.asyncio
+async def test_personal_key_owner_lookup_error_marks_status_unreadable(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.proxy.auth import auth_checks
+
+    monkeypatch.setattr(auth_checks, "get_user_object", AsyncMock(side_effect=RuntimeError("db down")))
+    status: Final = await auth_checks.personal_key_owner_teams_with_status(
+        valid_token=_personal_caller(),
+        prisma_client=MagicMock(),
+        user_api_key_cache=UserApiKeyCache(),
+        proxy_logging_obj=MagicMock(),
+    )
+
+    assert status.unreadable is True
+    assert status.teams == ()
