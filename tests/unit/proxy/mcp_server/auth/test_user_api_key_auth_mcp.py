@@ -13632,28 +13632,40 @@ async def test_grant_reach_includes_permitted_open_servers_for_agents_with_acces
 
 
 @pytest.mark.asyncio
-async def test_grant_reach_sets_requires_fresh_policy_after_construction(
+@pytest.mark.parametrize(
+    ("access_group_ids", "agent_access_group_ids"),
+    [
+        pytest.param(("ag-1",), (), id="key-access-group"),
+        pytest.param((), ("ag-1",), id="agent-access-group"),
+    ],
+)
+async def test_grant_reach_reads_fresh_writer_policy_over_stale_reader(
     monkeypatch: pytest.MonkeyPatch,
+    rust_auth_stores: RustAuthStores,
+    access_group_ids: tuple[str, ...],
+    agent_access_group_ids: tuple[str, ...],
 ) -> None:
-    observed_fresh: Final[list[bool]] = []
-    real_get_access: Final = MCPRequestHandler.get_mcp_server_access
+    from litellm.proxy import proxy_server
+    from litellm.types.access_group import AccessGroupResponse
 
-    async def _capture(
-        user_api_key_auth: UserAPIKeyAuth | None,
-        *,
-        keyless_source: bool = False,
-        require_readable_team_policy: bool = False,
-        require_readable_org_policy: bool = False,
-    ) -> object:
-        observed_fresh.append(bool(user_api_key_auth and user_api_key_auth.requires_fresh_policy))
-        return await real_get_access(
-            user_api_key_auth,
-            keyless_source=keyless_source,
-            require_readable_team_policy=require_readable_team_policy,
-            require_readable_org_policy=require_readable_org_policy,
-        )
-
-    monkeypatch.setattr(MCPRequestHandler, "get_mcp_server_access", staticmethod(_capture))
-    perm: Final = LiteLLM_ObjectPermissionTable(object_permission_id="op-fresh", mcp_servers=["tickets"])
-    await MCPRequestHandler.grant_reach(perm, {"tickets"})
-    assert observed_fresh == [True]
+    rust_auth_stores.access_group.reader["ag-1"] = AccessGroupResponse.model_construct(
+        access_group_id="ag-1",
+        access_group_name="ag-1",
+        access_mcp_server_ids=["stale-srv"],
+    )
+    rust_auth_stores.access_group.writer["ag-1"] = AccessGroupResponse.model_construct(
+        access_group_id="ag-1",
+        access_group_name="ag-1",
+        access_mcp_server_ids=["tickets"],
+    )
+    fake_prisma: Final = MagicMock()
+    fake_prisma.db.litellm_mcptoolsettable.find_many = AsyncMock(return_value=[])
+    monkeypatch.setattr(proxy_server, "prisma_client", fake_prisma)
+    perm: Final = LiteLLM_ObjectPermissionTable(object_permission_id="op-fresh", mcp_servers=None)
+    reach: Final = await MCPRequestHandler.grant_reach(
+        perm,
+        {"tickets", "stale-srv"},
+        access_group_ids=access_group_ids,
+        agent_access_group_ids=agent_access_group_ids,
+    )
+    assert reach == frozenset({"tickets"})
