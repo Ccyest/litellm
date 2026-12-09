@@ -30,7 +30,6 @@ from litellm.proxy._types import (
 )
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.management_helpers.mcp_auth_profile_grants import UnreachableServer, canonicalize_grants
-from litellm.types.mcp_server.mcp_server_manager import MCPServer
 from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import (
     CatalogEntitlements,
     MCPRequestHandler,
@@ -44,6 +43,7 @@ from litellm.redis.stores.auth_cache import AuthObject
 from litellm.types.agents import AgentCaller
 from litellm.types.mcp import MCPAuth
 from litellm.types.mcp_server.auth_profile import StaticAuthProfile
+from litellm.types.mcp_server.mcp_server_manager import MCPServer
 from tests.unit.proxy.rust_auth_stores import RustAuthStores
 
 

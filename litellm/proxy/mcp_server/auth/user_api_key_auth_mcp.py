@@ -2355,13 +2355,15 @@ class MCPRequestHandler:
             require_key_access: Final[bool] = (
                 bool(settings_map.get("require_key_mcp_access_defined", False)) if settings_map is not None else False
             ) and not keyless_source
-            allowed_mcp_servers = list(
+            key_team_servers: Final = tuple(
                 key_team_server_ceiling(key_set, team_set, grants_set, require_key_access=require_key_access)
             )
 
             #########################################################
             # Check end_user permissions if end_user_id is set
             #########################################################
+            end_user_servers: Final[tuple[str, ...]]
+            end_user_restricts: Final[bool]
             if user_api_key_auth and user_api_key_auth.end_user_id:
                 allowed_mcp_servers_for_end_user: Final = await MCPRequestHandler._get_allowed_mcp_servers_for_end_user(
                     user_api_key_auth
@@ -2369,7 +2371,7 @@ class MCPRequestHandler:
 
                 # If end_user has explicit MCP server permissions, apply intersection
                 if len(allowed_mcp_servers_for_end_user) > 0:
-                    has_lower_level_mcp_restrictions = True
+                    end_user_restricts = True
                     verbose_logger.debug(
                         "End user %s has explicit MCP permissions: %s",
                         user_api_key_auth.end_user_id,
@@ -2378,13 +2380,13 @@ class MCPRequestHandler:
 
                     # Always apply intersection: key/team AND end_user
                     # This ensures end_user can only access servers that both they AND their key/team are authorized for
-                    filtered_servers: Final = []
-                    for _mcp_server in allowed_mcp_servers:
-                        if _mcp_server in allowed_mcp_servers_for_end_user:
-                            filtered_servers.append(_mcp_server)
-                    allowed_mcp_servers = filtered_servers
+                    end_user_servers = tuple(
+                        _mcp_server
+                        for _mcp_server in key_team_servers
+                        if _mcp_server in allowed_mcp_servers_for_end_user
+                    )
                     verbose_logger.debug(
-                        "Applied end_user intersection filter. Final allowed servers: %s", allowed_mcp_servers
+                        "Applied end_user intersection filter. Final allowed servers: %s", end_user_servers
                     )
                 # If flag is enabled but end_user has no permissions, block all access
                 elif general_settings.get("require_end_user_mcp_access_defined", False):
@@ -2393,28 +2395,40 @@ class MCPRequestHandler:
                         user_api_key_auth.end_user_id,
                     )
                     return MCPServerAccess(server_ids=(), scope="scoped")
+                else:
+                    end_user_servers = key_team_servers
+                    end_user_restricts = False
+            else:
+                end_user_servers = key_team_servers
+                end_user_restricts = False
 
             #########################################################
             # Check agent permissions if agent_id is set on the key
             #########################################################
+            agent_servers: Final[tuple[str, ...]]
+            agent_restricts: Final[bool]
             if user_api_key_auth and user_api_key_auth.agent_id:
                 agent_capped: Final = _agent_capped_servers(
-                    allowed_mcp_servers,
+                    list(end_user_servers),
                     await MCPRequestHandler.get_allowed_mcp_servers_for_agent(user_api_key_auth),
                     await MCPRequestHandler._get_agent_access_group_server_ceiling(user_api_key_auth),
                 )
                 if agent_capped is not None:
-                    has_lower_level_mcp_restrictions = True
-                    allowed_mcp_servers = list(agent_capped)
-                    verbose_logger.debug(
-                        "Applied agent intersection filter. Final allowed servers: %s", allowed_mcp_servers
-                    )
+                    agent_restricts = True
+                    agent_servers = tuple(agent_capped)
+                    verbose_logger.debug("Applied agent intersection filter. Final allowed servers: %s", agent_servers)
+                else:
+                    agent_servers = end_user_servers
+                    agent_restricts = False
+            else:
+                agent_servers = end_user_servers
+                agent_restricts = False
 
             #########################################################
             # Cap an agent key at what the user and team that invoked the agent may reach
             #########################################################
             caller_capped, caller_restricts = await MCPRequestHandler.apply_agent_caller_ceiling(
-                allowed_mcp_servers, user_api_key_auth
+                list(agent_servers), user_api_key_auth
             )
 
             #########################################################
@@ -2423,14 +2437,20 @@ class MCPRequestHandler:
             capped, user_restricts = await MCPRequestHandler._apply_user_server_ceiling(
                 caller_capped, user_api_key_auth, keyless_source=keyless_source
             )
-            allowed_mcp_servers = list(capped)
-            has_lower_level_mcp_restrictions = has_lower_level_mcp_restrictions or caller_restricts or user_restricts
+            user_servers: Final = list(capped)
+            has_lower_level_mcp_restrictions = (
+                has_lower_level_mcp_restrictions
+                or end_user_restricts
+                or agent_restricts
+                or caller_restricts
+                or user_restricts
+            )
 
             #########################################################
             # Apply org-level ceiling if org_id is set
             #########################################################
             org_ceiling: Final = await MCPRequestHandler._apply_primary_org_ceiling(
-                allowed_mcp_servers,
+                user_servers,
                 user_api_key_auth,
                 has_lower_level_mcp_restrictions,
                 keyless_source=keyless_source,
@@ -2438,11 +2458,12 @@ class MCPRequestHandler:
             )
             if org_ceiling is None:
                 return MCPServerAccess(server_ids=(), scope="unresolved")
-            allowed_mcp_servers, org_restricts = org_ceiling
+            final_allowed_mcp_servers: Final = org_ceiling[0]
+            org_restricts: Final = org_ceiling[1]
 
             declares_key_mcp_scope: Final = getattr(key_object_permission, "mcp_servers", None) is not None
             return MCPServerAccess(
-                server_ids=tuple(set(allowed_mcp_servers) - {SpecialMCPServerNames.no_mcp_servers.value}),
+                server_ids=tuple(set(final_allowed_mcp_servers) - {SpecialMCPServerNames.no_mcp_servers.value}),
                 scope=(
                     "scoped"
                     if has_lower_level_mcp_restrictions or org_restricts or declares_key_mcp_scope
