@@ -1,4 +1,5 @@
 from collections.abc import Mapping
+from dataclasses import dataclass
 from typing import Final, Literal, TypeAlias
 
 from fastapi import HTTPException, status
@@ -12,6 +13,11 @@ _NAMED: Final = {"user": "a user", "organization": "an organization", "customer"
 UNWRITTEN_GRANTS: Final = "mcp_auth_profiles cannot be set on this route yet."
 
 
+@dataclass(frozen=True, slots=True)
+class RefusedGrants:
+    message: str
+
+
 def sent_grants(object_permission: object) -> object | None:
     if isinstance(object_permission, LiteLLM_ObjectPermissionBase):
         return object_permission.mcp_auth_profiles
@@ -19,17 +25,29 @@ def sent_grants(object_permission: object) -> object | None:
     return None if fields is None else fields.get(GRANTS_FIELD)
 
 
+def auth_profile_grant_refusal(carrier: GrantRefuser, object_permission: object) -> RefusedGrants | None:
+    if sent_grants(object_permission) is None:
+        return None
+    return RefusedGrants(f"mcp_auth_profiles can be set on keys, teams and agents, not on {_NAMED[carrier]}.")
+
+
+def unwritten_grant_refusal(object_permission: object) -> RefusedGrants | None:
+    if sent_grants(object_permission) is None:
+        return None
+    return RefusedGrants(UNWRITTEN_GRANTS)
+
+
+def raise_grant_refusal(refusal: RefusedGrants | None) -> None:
+    if refusal is not None:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail={"error": refusal.message})
+
+
 def refuse_auth_profile_grants(carrier: GrantRefuser, object_permission: object) -> None:
-    if sent_grants(object_permission) is not None:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail={"error": f"mcp_auth_profiles can be set on keys, teams and agents, not on {_NAMED[carrier]}."},
-        )
+    raise_grant_refusal(auth_profile_grant_refusal(carrier, object_permission))
 
 
 def refuse_unwritten_grants(object_permission: object) -> None:
-    if sent_grants(object_permission) is not None:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail={"error": UNWRITTEN_GRANTS})
+    raise_grant_refusal(unwritten_grant_refusal(object_permission))
 
 
 def without_auth_profile_grants(permission: Mapping[str, object]) -> Mapping[str, object]:
