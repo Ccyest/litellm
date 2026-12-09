@@ -2362,67 +2362,49 @@ class MCPRequestHandler:
             #########################################################
             # Check end_user permissions if end_user_id is set
             #########################################################
-            end_user_servers: Final[tuple[str, ...]]
-            end_user_restricts: Final[bool]
-            if user_api_key_auth and user_api_key_auth.end_user_id:
-                allowed_mcp_servers_for_end_user: Final = await MCPRequestHandler._get_allowed_mcp_servers_for_end_user(
-                    user_api_key_auth
+            has_end_user: Final = bool(user_api_key_auth and user_api_key_auth.end_user_id)
+            allowed_mcp_servers_for_end_user: Final = (
+                await MCPRequestHandler._get_allowed_mcp_servers_for_end_user(user_api_key_auth) if has_end_user else []
+            )
+            if (
+                has_end_user
+                and not allowed_mcp_servers_for_end_user
+                and general_settings.get("require_end_user_mcp_access_defined", False)
+            ):
+                verbose_logger.debug(
+                    "require_end_user_mcp_access_defined=True and end_user %s has no MCP permissions - blocking MCP access",
+                    user_api_key_auth.end_user_id,
                 )
-
-                # If end_user has explicit MCP server permissions, apply intersection
-                if len(allowed_mcp_servers_for_end_user) > 0:
-                    end_user_restricts = True
-                    verbose_logger.debug(
-                        "End user %s has explicit MCP permissions: %s",
-                        user_api_key_auth.end_user_id,
-                        allowed_mcp_servers_for_end_user,
-                    )
-
-                    # Always apply intersection: key/team AND end_user
-                    # This ensures end_user can only access servers that both they AND their key/team are authorized for
-                    end_user_servers = tuple(
-                        _mcp_server
-                        for _mcp_server in key_team_servers
-                        if _mcp_server in allowed_mcp_servers_for_end_user
-                    )
-                    verbose_logger.debug(
-                        "Applied end_user intersection filter. Final allowed servers: %s", end_user_servers
-                    )
-                # If flag is enabled but end_user has no permissions, block all access
-                elif general_settings.get("require_end_user_mcp_access_defined", False):
-                    verbose_logger.debug(
-                        "require_end_user_mcp_access_defined=True and end_user %s has no MCP permissions - blocking MCP access",
-                        user_api_key_auth.end_user_id,
-                    )
-                    return MCPServerAccess(server_ids=(), scope="scoped")
-                else:
-                    end_user_servers = key_team_servers
-                    end_user_restricts = False
-            else:
-                end_user_servers = key_team_servers
-                end_user_restricts = False
+                return MCPServerAccess(server_ids=(), scope="scoped")
+            end_user_restricts: Final = bool(allowed_mcp_servers_for_end_user)
+            end_user_servers: Final = (
+                tuple(
+                    _mcp_server for _mcp_server in key_team_servers if _mcp_server in allowed_mcp_servers_for_end_user
+                )
+                if end_user_restricts
+                else key_team_servers
+            )
+            if end_user_restricts:
+                verbose_logger.debug(
+                    "Applied end_user intersection filter. Final allowed servers: %s", end_user_servers
+                )
 
             #########################################################
             # Check agent permissions if agent_id is set on the key
             #########################################################
-            agent_servers: Final[tuple[str, ...]]
-            agent_restricts: Final[bool]
-            if user_api_key_auth and user_api_key_auth.agent_id:
-                agent_capped: Final = _agent_capped_servers(
+            agent_capped: Final = (
+                _agent_capped_servers(
                     list(end_user_servers),
                     await MCPRequestHandler.get_allowed_mcp_servers_for_agent(user_api_key_auth),
                     await MCPRequestHandler._get_agent_access_group_server_ceiling(user_api_key_auth),
                 )
-                if agent_capped is not None:
-                    agent_restricts = True
-                    agent_servers = tuple(agent_capped)
-                    verbose_logger.debug("Applied agent intersection filter. Final allowed servers: %s", agent_servers)
-                else:
-                    agent_servers = end_user_servers
-                    agent_restricts = False
-            else:
-                agent_servers = end_user_servers
-                agent_restricts = False
+                if user_api_key_auth and user_api_key_auth.agent_id
+                else None
+            )
+            agent_restricts: Final = agent_capped is not None
+            agent_servers: Final = tuple(agent_capped) if agent_capped is not None else end_user_servers
+            if agent_restricts:
+                verbose_logger.debug("Applied agent intersection filter. Final allowed servers: %s", agent_servers)
 
             #########################################################
             # Cap an agent key at what the user and team that invoked the agent may reach
@@ -3753,6 +3735,12 @@ class MCPRequestHandler:
         return team_obj.organization_id
 
     @staticmethod
+    async def _grant_reach_agent_group_ceiling(agent_access_group_ids: Sequence[str]) -> frozenset[str]:
+        agent_carrier: Final = UserAPIKeyAuth(access_group_ids=list(agent_access_group_ids))
+        agent_carrier.requires_fresh_policy = True
+        return frozenset(await MCPRequestHandler._get_key_access_group_mcp_server_extras(agent_carrier))
+
+    @staticmethod
     async def grant_reach(
         permission: LiteLLM_ObjectPermissionTable,
         requested: AbstractSet[str],
@@ -3794,23 +3782,20 @@ class MCPRequestHandler:
             return frozenset()
         if access.scope == "unresolved":
             return frozenset()
-        scoped_servers: Final[frozenset[str]]
-        if agent_access_group_ids:
-            if bool(permission.mcp_toolsets) and not access.server_ids:
-                scoped_servers = frozenset()
-            else:
-                agent_carrier: Final = UserAPIKeyAuth(access_group_ids=list(agent_access_group_ids))
-                agent_carrier.requires_fresh_policy = True
-                agent_group_ceiling: Final = frozenset(
-                    await MCPRequestHandler._get_key_access_group_mcp_server_extras(agent_carrier)
-                )
-                scoped_servers = (
-                    frozenset(access.server_ids) & agent_group_ceiling
-                    if access.scope == "scoped"
-                    else agent_group_ceiling
-                )
-        else:
-            scoped_servers = frozenset(access.server_ids)
+        agent_group_ceiling: Final[frozenset[str] | None] = (
+            await MCPRequestHandler._grant_reach_agent_group_ceiling(agent_access_group_ids)
+            if agent_access_group_ids and not (bool(permission.mcp_toolsets) and not access.server_ids)
+            else None
+        )
+        scoped_servers: Final[frozenset[str]] = (
+            frozenset()
+            if agent_access_group_ids and agent_group_ceiling is None
+            else (
+                frozenset(access.server_ids) & agent_group_ceiling
+                if agent_group_ceiling is not None and access.scope == "scoped"
+                else (agent_group_ceiling if agent_group_ceiling is not None else frozenset(access.server_ids))
+            )
+        )
         settings: Final = as_str_mapping(getattr(proxy_server, "general_settings", None))
         respects_scope: Final = (
             bool(settings.get("mcp_allow_all_keys_respects_mcp_scope", False)) if settings is not None else False
