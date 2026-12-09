@@ -64,6 +64,7 @@ from litellm.proxy.db.token_auth import (
     parse_database_token_expiration,
     parse_iam_endpoint_from_url,
 )
+from litellm.rust_bridge._rust import PgBouncerServerTls
 
 PGBOUNCER_ENV_PREFIX: Final = "LITELLM_PGBOUNCER_"
 PGBOUNCER_POOLED_ENV_VAR: Final = "LITELLM_PGBOUNCER_POOLED_DATABASE_URL"
@@ -91,10 +92,6 @@ PRISMA_TLS_PARAM_KEYS: Final[frozenset[str]] = frozenset(
     {"sslmode", "sslcert", "sslaccept", "sslidentity", "sslpassword", "channel_binding", "gssencmode"}
 )
 POOLED_URL_DROPPED_KEYS: Final[frozenset[str]] = PRISMA_TLS_PARAM_KEYS | frozenset(("options", "pgbouncer"))
-PGBOUNCER_SSLMODES: Final[frozenset[str]] = frozenset(
-    {"disable", "allow", "prefer", "require", "verify-ca", "verify-full"}
-)
-PGBOUNCER_VERIFYING_SSLMODES: Final[frozenset[str]] = frozenset({"verify-ca", "verify-full"})
 CHANNEL_BINDING_MODES: Final[frozenset[str]] = frozenset({"disable", "prefer", "require"})
 
 
@@ -182,18 +179,28 @@ def _connect_query(options: str) -> str | PgBouncerError:
     )
 
 
-def _server_tls_settings(sslmode: str, ca_file: str, ca_path: Path) -> tuple[str, ...] | PgBouncerError:
-    """``server_tls_*`` lines for the TLS params of the libpq URL psycopg connects with, so PgBouncer checks what
-    the native pool checks. ``ca_path`` is the runtime-dir copy of ``ca_file``: the original is often unreadable
-    for the user PgBouncer drops to."""
-    if sslmode not in PGBOUNCER_SSLMODES:
-        return PgBouncerError(f"unsupported sslmode {sslmode!r} on DATABASE_URL")
-    if sslmode in PGBOUNCER_VERIFYING_SSLMODES and ca_file in ("", "system"):
-        return PgBouncerError(
-            "DATABASE_URL asks for a verified TLS connection but names no CA bundle; "
-            "add sslcert=<ca.pem> (or sslrootcert=) so the in-container PgBouncer can verify Postgres"
-        )
-    return (f"server_tls_sslmode = {sslmode}", *((f"server_tls_ca_file = {ca_path}",) if ca_file else ()))
+def _server_tls(
+    server_tls: PgBouncerServerTls.Settings | PgBouncerServerTls.UnsupportedSslmode | PgBouncerServerTls.NoCaFile,
+) -> PgBouncerServerTls.Settings | PgBouncerError:
+    match server_tls:
+        case PgBouncerServerTls.UnsupportedSslmode(sslmode=sslmode):
+            return PgBouncerError(f"unsupported sslmode {sslmode!r} on DATABASE_URL")
+        case PgBouncerServerTls.NoCaFile():
+            return PgBouncerError(
+                "DATABASE_URL asks for a verified TLS connection but names no CA bundle; "
+                "add sslcert=<ca.pem> (or sslrootcert=) so the in-container PgBouncer can verify Postgres"
+            )
+        case PgBouncerServerTls.Settings():
+            return server_tls
+
+
+def _server_tls_lines(server_tls: PgBouncerServerTls.Settings, ca_path: Path) -> tuple[str, ...]:
+    """``ca_path`` is the runtime-dir copy of the CA file: the original is often unreadable for the user PgBouncer
+    drops to."""
+    return (
+        f"server_tls_sslmode = {server_tls.sslmode}",
+        *((f"server_tls_ca_file = {ca_path}",) if server_tls.ca_file else ()),
+    )
 
 
 def _channel_binding(query: str) -> str | None:
@@ -222,13 +229,9 @@ def plan_pgbouncer(
     PgBouncer itself refuses to do.
     """
     from litellm.proxy.db.db_url_settings import translate_libpq_ssl_params
-    from litellm.rust_bridge._rust import libpq_url
+    from litellm.rust_bridge._rust import pgbouncer_server_tls
 
-    libpq_tls: Final[Mapping[str, str]] = MappingProxyType(
-        dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(libpq_url(upstream_url)).query))
-    )
-    sslmode: Final = libpq_tls.get("sslmode", "prefer")
-    ca_file: Final = libpq_tls.get("sslrootcert", "") if sslmode in PGBOUNCER_VERIFYING_SSLMODES else ""
+    server_tls: Final = pgbouncer_server_tls(upstream_url)
     parsed: Final = urllib.parse.urlsplit(translate_libpq_ssl_params(upstream_url, lambda path, _host, _port: path))
     params: Final[Mapping[str, str]] = MappingProxyType(
         dict(urllib.parse.parse_qsl(parsed.query, keep_blank_values=True))
@@ -250,7 +253,7 @@ def plan_pgbouncer(
             "channel_binding=require cannot be honored with the in-container PgBouncer, which does not bind its "
             "connection to Postgres; remove it from DATABASE_URL or turn off LITELLM_PGBOUNCER_ENABLED"
         )
-    tls: Final = _server_tls_settings(sslmode, ca_file, runtime_dir / PGBOUNCER_CA_NAME)
+    tls: Final = _server_tls(server_tls)
     if isinstance(tls, PgBouncerError):
         return tls
     connect_query: Final = _connect_query(params["options"]) if params.get("options") else ""
@@ -282,7 +285,7 @@ def plan_pgbouncer(
             f"default_pool_size = {settings.max_db_connections}",
             f"max_db_connections = {settings.max_db_connections}",
             "ignore_startup_parameters = extra_float_digits",
-            *tls,
+            *_server_tls_lines(tls, runtime_dir / PGBOUNCER_CA_NAME),
             *((f"user = {run_as_user}",) if run_as_user else ()),
             "",
         )
@@ -302,7 +305,7 @@ def plan_pgbouncer(
         upstream_user=username,
         upstream_password=password,
         pool_password=pool_password,
-        ca_source=ca_file or None,
+        ca_source=tls.ca_file,
     )
 
 

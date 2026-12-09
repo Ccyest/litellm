@@ -2,7 +2,7 @@ use std::{sync::Arc, time::UNIX_EPOCH};
 
 use litellm_db::{Call, ConnectOptions, Observer, Outcome, Pools, QueryEvent};
 use litellm_db_resolve::{
-    Limits, Overlay, PRISMA_CONNECT_TIMEOUT_SECONDS, REPLICA_URL, Rule, WRITER_URL,
+    Limits, Overlay, PRISMA_CONNECT_TIMEOUT_SECONDS, REPLICA_URL, Rule, WRITER_URL, pgbouncer,
 };
 use litellm_host_python::PythonContext;
 use litellm_secret_value::SecretValue;
@@ -102,6 +102,48 @@ pub(crate) fn libpq_url(py: Python<'_>, url: &str) -> PyResult<String> {
     Ok(py
         .detach(|| runtime.block_on(unsettled.settle()))
         .to_string())
+}
+
+/// The `server_tls_*` settings an in-container PgBouncer connects to Postgres with, or why it cannot.
+#[pyclass(
+    frozen,
+    name = "PgBouncerServerTls",
+    module = "litellm.rust_bridge._rust"
+)]
+pub(crate) enum PgBouncerServerTls {
+    Settings {
+        sslmode: String,
+        ca_file: Option<String>,
+    },
+    UnsupportedSslmode {
+        sslmode: String,
+    },
+    NoCaFile {},
+}
+
+impl From<Result<pgbouncer::ConnectOptions, pgbouncer::Refusal>> for PgBouncerServerTls {
+    fn from(options: Result<pgbouncer::ConnectOptions, pgbouncer::Refusal>) -> Self {
+        match options {
+            Ok(options) => Self::Settings {
+                sslmode: options.sslmode().to_owned(),
+                ca_file: options.ca_file().map(str::to_owned),
+            },
+            Err(pgbouncer::Refusal::UnsupportedSslmode(sslmode)) => {
+                Self::UnsupportedSslmode { sslmode }
+            }
+            Err(pgbouncer::Refusal::NoCaFile) => Self::NoCaFile {},
+        }
+    }
+}
+
+/// The TLS an in-container PgBouncer connects to Postgres with for `url`, asking the server first when the
+/// url verifies only if TLS is offered. A host `urlsplit` refuses raises `ValueError`, as `urlsplit` does.
+#[pyfunction]
+pub(crate) fn pgbouncer_server_tls(py: Python<'_>, url: &str) -> PyResult<PgBouncerServerTls> {
+    let runtime = litellm_host_python::runtime_handle()?;
+    let unsettled = pgbouncer::connect_options(url)
+        .map_err(|error| PyValueError::new_err(error.to_string()))?;
+    Ok(py.detach(|| runtime.block_on(unsettled.settle())).into())
 }
 
 /// The Rust pool's endpoint for the database url the Python host assembled, in the operator's spelling.
