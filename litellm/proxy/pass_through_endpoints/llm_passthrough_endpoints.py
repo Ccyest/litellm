@@ -271,10 +271,12 @@ passthrough_endpoint_router: Final = PassthroughEndpointRouter()
 
 
 def create_request_copy(request: Request):
+    from litellm.proxy.litellm_pre_call_utils import redact_credential_headers
+
     return {
         "method": request.method,
         "url": str(request.url),
-        "headers": safe_get_request_headers(request).copy(),
+        "headers": redact_credential_headers(request.headers),
         "cookies": request.cookies,
         "query_params": dict(request.query_params),
     }
@@ -902,6 +904,7 @@ async def vllm_proxy_route(
     """
     [Docs](https://docs.litellm.ai/docs/pass_through/vllm)
     """
+    from litellm.proxy.litellm_pre_call_utils import passthrough_request_headers
     from litellm.proxy.proxy_server import llm_router
 
     request_body: Final = await get_request_body(request)
@@ -926,7 +929,7 @@ async def vllm_proxy_route(
                 method=request.method,
                 endpoint=endpoint,
                 request_query_params=request.query_params,
-                request_headers=safe_get_request_headers(request),
+                request_headers=passthrough_request_headers(request, request.headers),
                 stream=is_streaming_request,
                 content=None,
                 data=None,
@@ -2919,6 +2922,8 @@ async def _relay_router_model(
     is_streaming_request: bool,
     user_api_key_dict: UserAPIKeyAuth,
 ) -> Response:
+    from litellm.proxy.litellm_pre_call_utils import passthrough_request_headers
+
     try:
         result: Final = _DECODED_JSON.validate_python(
             await llm_router.allm_passthrough_route(
@@ -2926,7 +2931,7 @@ async def _relay_router_model(
                 method=request.method,
                 endpoint=endpoint,
                 request_query_params=request.query_params,
-                request_headers=safe_get_request_headers(request),
+                request_headers=passthrough_request_headers(request, request.headers),
                 stream=is_streaming_request,
                 content=None,
                 data=None,
@@ -3306,7 +3311,9 @@ def get_vertex_ai_allowed_incoming_headers(request: Request) -> dict:
     Returns:
         dict: Headers dictionary with only allowed headers
     """
-    incoming_headers: Final = safe_get_request_headers(request)
+    from litellm.proxy.litellm_pre_call_utils import configured_proxy_key_header, without_configured_proxy_header
+
+    incoming_headers: Final = without_configured_proxy_header(request.headers, configured_proxy_key_header())
     headers: Final = {}
     for header_name in ALLOWED_VERTEX_AI_PASSTHROUGH_HEADERS:
         if header_name in incoming_headers:
@@ -5156,13 +5163,14 @@ async def vertex_ai_live_websocket_passthrough(
     Note: This function should be registered in proxy_server.py using:
     app.websocket("/vertex_ai/live")(vertex_ai_live_websocket_passthrough)
     """
+    from litellm.proxy.litellm_pre_call_utils import configured_proxy_key_header, without_configured_proxy_header
     from litellm.proxy.proxy_server import proxy_logging_obj
 
     _ = user_api_key_dict  # passthrough route already authenticated; avoid lint warnings
 
     await websocket.accept()
 
-    incoming_headers: Final = dict(websocket.headers)
+    incoming_headers: Final = without_configured_proxy_header(websocket.headers, configured_proxy_key_header())
     live_target: Final = _resolve_vertex_live_target(
         vertex_project=vertex_project,
         vertex_location=vertex_location,

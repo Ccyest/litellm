@@ -20654,7 +20654,7 @@ async def login(request: Request):
 async def login_resume(request: Request) -> RedirectResponse:
     """Send a browser that is signed in to the dashboard back to the return_to it asked for before sign-in"""
     from litellm.proxy.management_endpoints.ui_sso import read_return_to_cookie, sso_return_to_redirect
-    from litellm.proxy.mcp_server.byok_oauth_endpoints import session_identity_from_cookie
+    from litellm.proxy.mcp_server.byok_oauth_endpoints import browser_session_identity
     from litellm.proxy.utils import get_custom_url
 
     dashboard: Final = RedirectResponse(
@@ -20662,7 +20662,7 @@ async def login_resume(request: Request) -> RedirectResponse:
     )
     dashboard.delete_cookie(key="litellm_cp_return_to")
     session_token: Final = request.cookies.get("token")
-    if session_token is None or session_identity_from_cookie(request)[0] is None:
+    if session_token is None or (await browser_session_identity(request))[0] is None:
         return dashboard
     try:
         resumed: Final = await sso_return_to_redirect(

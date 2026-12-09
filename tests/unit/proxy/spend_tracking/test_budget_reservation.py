@@ -18,9 +18,9 @@ from fastapi import Request
 
 import litellm
 from litellm.caching import DualCache
+from litellm.llms.openai.responses.transformation import OPENAI_RESPONSES_API_MIN_MAX_OUTPUT_TOKENS
 from litellm.models.budget import BudgetLimit, LiteLLM_BudgetTable
 from litellm.proxy import proxy_server
-from litellm.llms.openai.responses.transformation import OPENAI_RESPONSES_API_MIN_MAX_OUTPUT_TOKENS
 from litellm.proxy._types import (
     LiteLLM_TeamMembership,
     LiteLLM_TeamTable,
@@ -34,13 +34,13 @@ from litellm.proxy.spend_tracking.budget_reservation import (
     DEFAULT_MAX_OUTPUT_TOKENS_FALLBACK,
     _get_budget_counters,
     _get_team_member_budget_counter,
-    input_cost_for_cost_info,
-    max_cost_for_cost_info,
     count_request_input_tokens,
     customer_window_counters,
     estimate_request_input_cost,
     estimate_request_max_cost,
     get_budget_window_start,
+    input_cost_for_cost_info,
+    max_cost_for_cost_info,
     reconcile_budget_reservation,
     reserve_budget_for_request,
 )
@@ -188,7 +188,10 @@ async def test_only_forwarded_subscription_oauth_skips_budget_hold(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("route", ["/v1/messages", "/v1/chat/completions"])
-@pytest.mark.parametrize("source", ["bare", "bearer", "key", "team", "global", "group", "cli", "completion"])
+@pytest.mark.parametrize(
+    "source",
+    ["bare", "bearer", "iap", "operator", "iap_operator", "key", "team", "global", "group", "cli", "completion"],
+)
 async def test_subscription_hold_uses_consumed_credential_and_prepared_model(
     route: str,
     source: str,
@@ -201,6 +204,7 @@ async def test_subscription_hold_uses_consumed_credential_and_prepared_model(
                 "model_name": "claude",
                 "litellm_params": {
                     "model": "anthropic/claude-sonnet-4-5",
+                    **({"oauth_client_credentials": True} if source in ("operator", "iap_operator") else {}),
                     "input_cost_per_token": 0.001,
                     "output_cost_per_token": 0.002,
                 },
@@ -225,11 +229,21 @@ async def test_subscription_hold_uses_consumed_credential_and_prepared_model(
     monkeypatch.setattr(litellm, "model_alias_map", {"claude": "paid"} if source == "global" else {})
     monkeypatch.setattr(proxy_server, "user_model", "paid" if source == "cli" else None)
     monkeypatch.setattr(
-        proxy_server, "general_settings", {"completion_model": "paid"} if source == "completion" else {}
+        proxy_server,
+        "general_settings",
+        {
+            **({"completion_model": "paid"} if source == "completion" else {}),
+            **(
+                {"litellm_key_header_name": "X-Iap-Assertion", "enable_jwt_auth": True}
+                if source in ("iap", "iap_operator")
+                else {}
+            ),
+        },
     )
     monkeypatch.setenv("ANTHROPIC_AUTH_TOKEN", "operator-bearer")
     monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
-    credential: Final = "sk-ant-oat-test" if source == "bare" else "Bearer sk-ant-oat-test"
+    subscription: Final = "-".join(("sk", "ant", "oat", "test"))
+    credential: Final = subscription if source == "bare" else f"Bearer {subscription}"
     result: Final = await reserve_budget_for_request(
         request_body={"model": "claude", "messages": ANTHROPIC_MESSAGES, "max_tokens": 1},
         route=route,
@@ -246,12 +260,14 @@ async def test_subscription_hold_uses_consumed_credential_and_prepared_model(
                 "path": route,
                 "headers": [
                     (b"authorization", credential.encode()),
-                    (b"x-litellm-api-key", b"sk-test"),
+                    (b"x-iap-assertion", b"test-iap-assertion")
+                    if source in ("iap", "iap_operator")
+                    else (b"x-litellm-api-key", b"sk-test"),
                 ],
             }
         ),
     )
-    if source == "bearer":
+    if source in ("bearer", "iap"):
         assert result is None
         return
     assert result is not None

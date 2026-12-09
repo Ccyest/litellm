@@ -3568,6 +3568,148 @@ class TestMCPDelegateAuthToUpstream:
             assert auth_result.user_id == "real-user"
             mock_auth.assert_called_once()
 
+    @pytest.mark.parametrize("server_mode", ["true_passthrough", "legacy_delegate"])
+    @pytest.mark.parametrize("valid", [True, False])
+    async def test_configured_iap_assertion_takes_precedence_over_delegate(self, server_mode: str, valid: bool) -> None:
+        from litellm.proxy import proxy_server
+        from litellm.types.mcp import MCPAuth
+
+        assertion: Final = self._jwt()
+        scope: Final = {
+            "type": "http",
+            "method": "POST",
+            "path": "/mcp/delegated_oauth_server",
+            "headers": [(b"authorization", b"Bearer upstream-token"), (b"x-iap-assertion", assertion.encode())],
+        }
+        admission: Final = AsyncMock(
+            return_value=UserAPIKeyAuth(user_id="iap-user"),
+            side_effect=None if valid else HTTPException(401),
+        )
+        with (
+            patch.dict(
+                proxy_server.general_settings, {"enable_jwt_auth": True, "litellm_key_header_name": "X-IAP-Assertion"}
+            ),
+            patch("litellm.proxy.mcp_server.auth.user_api_key_auth_mcp.user_api_key_auth", admission),
+            patch("litellm.proxy.mcp_server.mcp_server_manager.global_mcp_server_manager") as manager,
+        ):
+            manager.get_mcp_server_by_name.return_value = self._make_server(
+                auth_type=MCPAuth.true_passthrough if server_mode == "true_passthrough" else MCPAuth.oauth2,
+                delegate_auth_to_upstream=server_mode == "legacy_delegate",
+            )
+            if valid:
+                auth_result, _, _, _, oauth2_headers, raw_headers = await MCPRequestHandler.process_mcp_request(scope)
+                assert auth_result.user_id == "iap-user"
+                assert oauth2_headers == {"Authorization": "Bearer upstream-token"}
+                assert "x-iap-assertion" not in raw_headers
+                assert auth_result.mcp_forwards_caller_authorization is (server_mode == "legacy_delegate")
+            else:
+                with pytest.raises(HTTPException) as refused:
+                    await MCPRequestHandler.process_mcp_request(scope)
+                assert refused.value.status_code == 401
+
+        admission.assert_awaited_once()
+        assert admission.await_args.kwargs["request"].headers["x-iap-assertion"] == assertion
+        assert admission.await_args.kwargs["api_key"] == ""
+
+    @pytest.mark.parametrize("configured_header", ["authorization", "x-iap-assertion"])
+    async def test_true_passthrough_does_not_admit_using_the_upstream_authorization(
+        self, configured_header: str
+    ) -> None:
+        from litellm.proxy import proxy_server
+        from litellm.types.mcp import MCPAuth
+
+        upstream: Final = f"Bearer {self._jwt()}"
+        scope: Final = {
+            "type": "http",
+            "method": "POST",
+            "path": "/mcp/delegated_oauth_server",
+            "headers": [(b"authorization", upstream.encode()), (b"x-iap-assertion", b"not-a-jwt")],
+        }
+        with (
+            patch.dict(
+                proxy_server.general_settings, {"enable_jwt_auth": True, "litellm_key_header_name": configured_header}
+            ),
+            patch("litellm.proxy.mcp_server.auth.user_api_key_auth_mcp.user_api_key_auth") as admission,
+            patch("litellm.proxy.mcp_server.mcp_server_manager.global_mcp_server_manager") as manager,
+        ):
+            manager.get_mcp_server_by_name.return_value = self._make_server(auth_type=MCPAuth.true_passthrough)
+            identity, _, _, _, oauth2_headers, raw_headers = await MCPRequestHandler.process_mcp_request(scope)
+
+        admission.assert_not_awaited()
+        assert identity.user_id is None
+        assert oauth2_headers == {"Authorization": upstream}
+        assert raw_headers["authorization"] == upstream
+
+    async def test_iap_legacy_delegate_scrubs_litellm_issued_authorization(self) -> None:
+        from litellm.proxy import proxy_server
+
+        master_key: Final = "-".join(("sk", os.urandom(16).hex()))
+        assertion: Final = self._jwt()
+        scope: Final = {
+            "type": "http",
+            "method": "POST",
+            "path": "/mcp/delegated_oauth_server",
+            "headers": [(b"authorization", f"Bearer {master_key}".encode()), (b"x-iap-assertion", assertion.encode())],
+        }
+        admission: Final = AsyncMock(return_value=UserAPIKeyAuth(user_id="iap-user"))
+        with (
+            patch.object(proxy_server, "master_key", master_key),
+            patch.dict(
+                proxy_server.general_settings, {"enable_jwt_auth": True, "litellm_key_header_name": "x-iap-assertion"}
+            ),
+            self._delegate_admission(admission),
+        ):
+            identity, _, _, _, oauth2_headers, raw_headers = await MCPRequestHandler.process_mcp_request(scope)
+
+        assert identity.user_id == "iap-user"
+        assert not identity.mcp_forwards_caller_authorization
+        assert oauth2_headers == {}
+        assert raw_headers == {}
+
+    @pytest.mark.parametrize("admitted", [True, False])
+    async def test_iap_mcp_checks_only_canonical_authorization_after_admission(self, admitted: bool) -> None:
+        from litellm.proxy import proxy_server
+
+        canonical: Final = "-".join(("sk", os.urandom(16).hex()))
+        alternate: Final = "-".join(("sk", os.urandom(16).hex()))
+        scope: Final = {
+            "type": "http",
+            "method": "POST",
+            "path": "/mcp/delegated_oauth_server",
+            "headers": [
+                (b"authorization", f"Bearer {canonical}".encode()),
+                (b"authorization-extra", f"Bearer {alternate}".encode()),
+                (b"x-iap-assertion", self._jwt().encode()),
+            ],
+        }
+        admission: Final = AsyncMock(
+            return_value=UserAPIKeyAuth(user_id="iap-user"),
+            side_effect=None if admitted else HTTPException(status_code=401),
+        )
+
+        async def key_lookup(token: str) -> bool:
+            admission.assert_awaited_once()
+            assert token == canonical
+            return False
+
+        with (
+            patch.dict(
+                proxy_server.general_settings, {"enable_jwt_auth": True, "litellm_key_header_name": "x-iap-assertion"}
+            ),
+            self._delegate_admission(admission),
+            patch("litellm.proxy.mcp_server.bridge_token_flow.virtual_key_may_exist", side_effect=key_lookup) as lookup,
+        ):
+            if admitted:
+                identity, _, _, _, oauth2_headers, _ = await MCPRequestHandler.process_mcp_request(scope)
+                assert identity.user_id == "iap-user"
+                assert oauth2_headers == {"Authorization": f"Bearer {canonical}"}
+                lookup.assert_awaited_once_with(canonical)
+            else:
+                with pytest.raises(HTTPException) as refused:
+                    await MCPRequestHandler.process_mcp_request(scope)
+                assert refused.value.status_code == 401
+                lookup.assert_not_awaited()
+
     async def test_authorization_bearer_on_delegate_server_establishes_litellm_principal(self):
         """
         A bare sk- bearer the key table may hold takes normal LiteLLM admission
@@ -10456,6 +10598,21 @@ class TestSessionBearerEgressScrub:
         )
 
         assert oauth2 == {"Authorization": upstream_token}
+
+    async def test_scrub_removes_the_configured_assertion_header(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(
+            "litellm.proxy.proxy_server.general_settings", {"litellm_key_header_name": "X-Iap-Assertion"}
+        )
+        _, raw, _, _ = MCPRequestHandler.scrub_gateway_admission_credentials(
+            admitted=False,
+            oauth2_headers=None,
+            raw_headers={"x-iap-assertion": "assertion", "x-pass-x-iap-assertion": "assertion", "x-tenant": "tenant"},
+            mcp_auth_header=None,
+            mcp_server_auth_headers=None,
+            admitted_credential=None,
+        )
+
+        assert raw == {"x-tenant": "tenant"}
 
     @pytest.mark.parametrize(
         ("headers", "custom_key_header_name", "expected"),

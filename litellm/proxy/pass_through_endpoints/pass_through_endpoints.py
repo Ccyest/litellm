@@ -171,7 +171,10 @@ from litellm.proxy.litellm_pre_call_utils import (  # noqa: F401  # legacy modul
     _key_or_team_allows_client_pricing_override,  # pyright: ignore[reportPrivateUsage]  # reuse the proxy's pricing trust policy
     _strip_client_pricing_overrides,  # pyright: ignore[reportPrivateUsage]  # sanitize before trusted hooks add guardrail costs
     check_customer_request_model_access,
+    configured_proxy_key_header,
     get_dynamic_logging_metadata,  # pyright: ignore[reportPrivateUsage]  # shared proxy helper, same import style as _read_request_body above
+    matches_proxy_key_header,
+    passthrough_request_headers,
     redact_credential_headers,
     resolve_customer_request_usage,
     strip_client_guardrail_information,
@@ -3161,9 +3164,10 @@ def _relay_request_headers(
     upstream_headers_filter: Callable[[Mapping[str, str]], Mapping[str, str]],
     parent_span: object,
 ) -> Mapping[str, str]:
-    cached: Final = cast(Mapping[str, str], safe_get_request_headers(request))  # cast-ok: cached Starlette headers
     tracestate: Final = request.headers.getlist("tracestate") if preserve_trace_context else ()
-    request_headers: Final = {**cached, "tracestate": ",".join(tracestate)} if len(tracestate) > 1 else dict(cached)
+    cached: Final = cast(Mapping[str, str], safe_get_request_headers(request))  # cast-ok: cached Starlette headers
+    incoming: Final = passthrough_request_headers(request, cached)
+    request_headers: Final = {**incoming, "tracestate": ",".join(tracestate)} if len(tracestate) > 1 else incoming
     relay_headers: Final = (
         _with_caller_trace_headers(custom_headers, request_headers)
         if preserve_trace_context and forward_headers is not True
@@ -3659,12 +3663,15 @@ async def websocket_passthrough_request(
         await websocket.accept()
         verbose_proxy_logger.debug("WebSocket passthrough (%s): WebSocket connection accepted", endpoint)
 
+    configured_header: Final = configured_proxy_key_header()
     forwarded_headers: Final = {
         **custom_headers,
         **{
             header_name: header_value
             for header_name, header_value in websocket.headers.items()
-            if forward_headers and header_name.lower() in _WEBSOCKET_FORWARDED_HEADERS
+            if forward_headers
+            and header_name.lower() in _WEBSOCKET_FORWARDED_HEADERS
+            and not matches_proxy_key_header(header_name, configured_header)
         },
     }
     upstream_headers: Final = _with_trace_context(forwarded_headers, parent_span=user_api_key_dict.parent_otel_span)
@@ -3717,7 +3724,7 @@ async def websocket_passthrough_request(
     dummy_request: Final = DummyRequest(
         url=target,
         method="WEBSOCKET",
-        headers=dict(websocket.headers) if hasattr(websocket, "headers") else {},
+        headers=dict(redact_credential_headers(websocket.headers)) if hasattr(websocket, "headers") else {},
     )
 
     # Initialize kwargs for logging using the same pattern as HTTP passthrough

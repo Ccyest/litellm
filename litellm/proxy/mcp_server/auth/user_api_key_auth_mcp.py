@@ -53,6 +53,7 @@ from litellm.proxy.auth.oauth2_check import OAuth2TokenValidationError
 from litellm.proxy.auth.user_api_key_auth import (  # noqa: F401  # legacy module exports
     _get_bearer_token_or_received_api_key,  # pyright: ignore[reportPrivateUsage]  # shared x-litellm-api-key parser lives with user_api_key_auth
     _run_centralized_common_checks,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
+    has_iap_jwt,
     run_centralized_common_checks,
     user_api_key_auth,
 )
@@ -67,6 +68,7 @@ from litellm.proxy.common_utils.user_api_key_cache import (
     get_management_object_ttl,
 )
 from litellm.proxy.db.db_lookup_gate import bounded_db_lookup
+from litellm.proxy.litellm_pre_call_utils import configured_proxy_auth_header, without_configured_proxy_header
 from litellm.proxy.mcp_server.catalog import global_manager
 from litellm.proxy.mcp_server.oauth_utils import (
     get_passthrough_resource_metadata_url,
@@ -799,7 +801,29 @@ class MCPRequestHandler:
             HTTPException: If headers are invalid or missing required headers
         """
         async with global_manager().catalog.operation():
+            from litellm.proxy.proxy_server import general_settings_view
+
             headers: Final = MCPRequestHandler.safe_get_headers_from_scope(scope)
+            settings: Final = general_settings_view()
+            request: Final = _admission_request(scope)
+            iap_header: Final = MCPRequestHandler._iap_assertion_header(request, settings)
+            # Inline import — auth_utils participates in a proxy import cycle.
+            from litellm.proxy.auth.auth_utils import (  # noqa: PLC0415
+                get_request_route,
+            )
+
+            request_route: Final = get_request_route(request)
+            public_metadata: Final = request_route.startswith("/.well-known/")
+            iap_identity: Final = (
+                await user_api_key_auth(api_key="", request=request)
+                if iap_header is not None and not public_metadata
+                else None
+            )
+            upstream_headers: Final = (
+                await MCPRequestHandler._iap_upstream_headers(headers, iap_header, classify=iap_identity is not None)
+                if iap_header is not None
+                else headers
+            )
 
             # Check if there is an explicit LiteLLM API key (primary header)
             has_explicit_litellm_key: Final = (
@@ -810,21 +834,21 @@ class MCPRequestHandler:
 
             # Get the old mcp_auth_header for backward compatibility
             mcp_auth_header = MCPRequestHandler.get_mcp_auth_header_from_headers(  # rebind-ok: pre-existing rebinding on a rename-only line
-                headers
+                upstream_headers
             )
 
             # Get the new server-specific auth headers
             mcp_server_auth_headers = MCPRequestHandler.get_mcp_server_auth_headers_from_headers(  # rebind-ok: pre-existing rebinding on a rename-only line
-                headers
+                upstream_headers
             )
 
             # Get the oauth2 headers
             oauth2_headers = MCPRequestHandler.get_oauth2_headers_from_headers(  # rebind-ok: pre-existing rebinding on a rename-only line
-                headers
+                upstream_headers, canonical_only=iap_header is not None
             )
 
             # Parse MCP servers from header
-            mcp_servers_header: Final = headers.get(MCPRequestHandler.LITELLM_MCP_SERVERS_HEADER_NAME)
+            mcp_servers_header: Final = upstream_headers.get(MCPRequestHandler.LITELLM_MCP_SERVERS_HEADER_NAME)
             verbose_logger.debug("Raw MCP servers header: %s", mcp_servers_header)
             mcp_servers = None
             if mcp_servers_header is not None:
@@ -836,17 +860,22 @@ class MCPRequestHandler:
                     mcp_servers = None
                 if mcp_servers_header == "" or (mcp_servers is not None and len(mcp_servers) == 0):
                     mcp_servers = []
-            # Create a proper Request object with mock body method to avoid ASGI receive channel issues
-            request: Final = _admission_request(scope)
-            # Inline import — auth_utils participates in a proxy import cycle.
-            from litellm.proxy.auth.auth_utils import (  # noqa: PLC0415
-                get_request_route,
-            )
-
-            request_route: Final = get_request_route(request)
             # Only OAuth metadata routes registered under /.well-known/ are public.
-            if request_route.startswith("/.well-known/"):
+            if public_metadata:
                 validated_user_api_key_auth = UserAPIKeyAuth()
+            elif iap_identity is not None:
+                forwards_caller: Final = bool(oauth2_headers) and bool(
+                    MCPRequestHandler._legacy_delegate_targets(
+                        path=request_route,
+                        mcp_servers=mcp_servers,
+                        client_ip=IPAddressUtils.get_mcp_client_ip(request),
+                    )
+                )
+                validated_user_api_key_auth = (
+                    iap_identity.model_copy(update={"mcp_forwards_caller_authorization": True})
+                    if forwards_caller
+                    else iap_identity
+                )
             elif (
                 has_explicit_litellm_key
                 and oauth2_headers
@@ -972,7 +1001,6 @@ class MCPRequestHandler:
                     )
 
             # Scrub gateway-shaped credentials and the exact LiteLLM credential that admitted this request.
-            raw_headers = dict(headers)
             from litellm.proxy.proxy_server import general_settings
 
             final_user_api_key_auth: Final = MCPRequestHandler._with_trusted_passthrough_team_id(
@@ -989,7 +1017,9 @@ class MCPRequestHandler:
                 general_settings.get("litellm_key_header_name")
             )
             admitted_credential: Final = (
-                None
+                headers[iap_header]
+                if iap_header is not None
+                else None
                 if final_user_api_key_auth.mcp_forwards_caller_authorization
                 else MCPRequestHandler.caller_admission_credential(
                     headers,
@@ -999,13 +1029,13 @@ class MCPRequestHandler:
             )
             (
                 oauth2_headers,
-                raw_headers,
+                scrubbed_headers,
                 mcp_auth_header,
                 mcp_server_auth_headers,
             ) = MCPRequestHandler.scrub_gateway_admission_credentials(
                 admitted=is_mcp_admitted_user_subject(final_user_api_key_auth),
                 oauth2_headers=oauth2_headers,
-                raw_headers=raw_headers,
+                raw_headers=dict(upstream_headers),
                 mcp_auth_header=mcp_auth_header,
                 mcp_server_auth_headers=mcp_server_auth_headers,
                 admitted_credential=admitted_credential,
@@ -1017,7 +1047,7 @@ class MCPRequestHandler:
                 mcp_servers,
                 mcp_server_auth_headers,
                 oauth2_headers,
-                raw_headers,
+                scrubbed_headers,
             )
 
     @staticmethod
@@ -1040,6 +1070,23 @@ class MCPRequestHandler:
         )
 
     @staticmethod
+    def _iap_assertion_header(request: Request, settings: Mapping[str, object]) -> str | None:
+        header: Final = configured_proxy_auth_header(request.headers, settings.get("litellm_key_header_name"))
+        return header if has_iap_jwt(request, settings) and header != "authorization" else None
+
+    @staticmethod
+    async def _iap_upstream_headers(headers: Headers, iap_header: str, *, classify: bool) -> Headers:
+        upstream: Final = without_configured_proxy_header(headers, iap_header)
+        authorization: Final = upstream.get("authorization")
+        if not classify or authorization is None:
+            return Headers(upstream)
+        if MCPRequestHandler._is_caller_admission_key(
+            authorization, headers[iap_header]
+        ) or await _bearer_is_litellm_credential(_normalize_caller_admission_credential(authorization)):
+            upstream.pop("authorization")
+        return Headers(upstream)
+
+    @staticmethod
     def scrub_gateway_admission_credentials(
         admitted: bool,
         oauth2_headers: dict[str, str] | None,
@@ -1053,7 +1100,11 @@ class MCPRequestHandler:
         credential from the implicitly forwarded top-level ``Authorization``. Raw headers (only forwarded
         when a server lists them in ``extra_headers``), ``x-mcp-auth`` and ``x-mcp-{alias}-authorization``
         keep the caller's LiteLLM key, since the admin or caller chose to send it there."""
+        from litellm.proxy.litellm_pre_call_utils import configured_proxy_key_header, without_configured_proxy_header
+
         gateway_shaped: Final = MCPRequestHandler._is_gateway_admission_credential
+        configured: Final = configured_proxy_key_header()
+        relay_configured: Final = None if configured == "authorization" else configured
 
         authz: Final = oauth2_headers.get("Authorization") if oauth2_headers else None
         if admitted or gateway_shaped(authz) or MCPRequestHandler._is_caller_admission_key(authz, admitted_credential):
@@ -1061,7 +1112,7 @@ class MCPRequestHandler:
 
         raw_headers = {
             k: v
-            for k, v in raw_headers.items()
+            for k, v in without_configured_proxy_header(raw_headers, relay_configured).items()
             if not ((admitted and k.lower() == "authorization") or gateway_shaped(v))
         }
 
@@ -2051,10 +2102,13 @@ class MCPRequestHandler:
         return MCPRequestHandler.get_guardrail_bearer_token(Headers(headers=dict(raw_headers or {})), auth)
 
     @staticmethod
-    def get_oauth2_headers_from_headers(headers: Headers) -> dict[str, str]:
+    def get_oauth2_headers_from_headers(headers: Headers, *, canonical_only: bool = False) -> dict[str, str]:
         """
         Get the oauth2 headers from the request headers.
         """
+        if canonical_only:
+            authorization: Final = headers.get("authorization")
+            return {"Authorization": authorization} if authorization is not None else {}
         oauth2_headers: Final = {}
         for header_name, header_value in headers.items():
             if header_name.lower().startswith("authorization"):

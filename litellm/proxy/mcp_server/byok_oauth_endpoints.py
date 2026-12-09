@@ -27,7 +27,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from typing_extensions import ReadOnly, TypedDict
 
 from litellm._logging import verbose_proxy_logger
-from litellm.proxy._types import UserAPIKeyAuth
+from litellm.proxy._types import ProxyException, UserAPIKeyAuth
 from litellm.proxy.mcp_server.catalog import public_catalog_operation
 from litellm.proxy.mcp_server.db import store_user_credential
 from litellm.proxy.mcp_server.oauth_utils import (
@@ -117,14 +117,18 @@ def session_identity_from_cookie(request: Request) -> tuple[str | None, str | No
     ``"username_password"``; byok_session tokens never set it) and
     rejecting any token whose ``type`` identifies it as non-UI.
     """
-    # Inline import avoids a circular dep (proxy_server -> mcp_server router).
+    user_id, session_key, login_method = _browser_session_cookie(request)
+    return (None, None) if login_method == "iap" else (user_id, session_key)
+
+
+def _browser_session_cookie(request: Request) -> tuple[str | None, str | None, str | None]:
     from litellm.proxy.proxy_server import master_key
 
     if not master_key:
-        return None, None
+        return None, None, None
     token: Final = request.cookies.get("token")
     if not token:
-        return None, None
+        return None, None, None
     try:
         payload: Final = jwt.decode(
             token,
@@ -136,19 +140,56 @@ def session_identity_from_cookie(request: Request) -> tuple[str | None, str | No
             options={"require": ["exp"]},
         )
     except jwt.InvalidTokenError:
-        return None, None
+        return None, None, None
     if payload.get("type") == "byok_session":
-        return None, None
-    if payload.get("login_method") not in ("sso", "username_password"):
-        return None, None
+        return None, None, None
+    login_method: Final = payload.get("login_method")
+    if not isinstance(login_method, str) or login_method not in ("sso", "username_password", "iap"):
+        return None, None, None
     user_id: Final = payload.get("user_id")
     if not isinstance(user_id, str) or not user_id:
-        return None, None
+        return None, None, None
     session_key: Final = payload.get("key")
-    return user_id, session_key if isinstance(session_key, str) and session_key else None
+    return user_id, session_key if isinstance(session_key, str) and session_key else None, login_method
 
 
 _session_identity_from_cookie: Final = session_identity_from_cookie
+
+
+async def _verify_iap_browser_session(request: Request, user_id: str) -> UserAPIKeyAuth | None:
+    from litellm.proxy.auth.auth_utils import get_request_route
+    from litellm.proxy.auth.route_checks import RouteChecks
+    from litellm.proxy.auth.user_api_key_auth import has_iap_jwt, user_api_key_auth_builder
+    from litellm.proxy.proxy_server import general_settings_view
+
+    if not has_iap_jwt(request, general_settings_view()):
+        return None
+    try:
+        identity: Final = await user_api_key_auth_builder(
+            request=request,
+            api_key="",
+            azure_api_key_header=None,
+            anthropic_api_key_header=None,
+            google_ai_studio_api_key_header=None,
+            azure_apim_header=None,
+            request_data={},
+            custom_litellm_key_header=None,
+        )
+    except (HTTPException, ProxyException):
+        return None
+    if not identity.jwt_claims or identity.user_id != user_id or identity.blocked:
+        return None
+    if identity.via_virtual_key or identity.api_key is not None:
+        return None
+    RouteChecks.should_call_route(route=get_request_route(request), valid_token=identity, request=request)
+    return identity
+
+
+async def browser_session_identity(request: Request) -> tuple[str | None, str | None]:
+    user_id, session_key, login_method = _browser_session_cookie(request)
+    if user_id is not None and login_method == "iap":
+        return (user_id, None) if await _verify_iap_browser_session(request, user_id) is not None else (None, None)
+    return user_id, session_key
 
 
 async def _session_key_is_live(session_key: str | None) -> bool:
@@ -191,7 +232,7 @@ async def _session_key_is_live(session_key: str | None) -> bool:
     return True
 
 
-async def live_browser_session_key(request: Request) -> tuple[str, UserAPIKeyAuth] | None:
+async def live_browser_session_key(request: Request, *, allow_iap: bool = True) -> tuple[str, UserAPIKeyAuth] | None:
     from datetime import datetime, timezone
 
     from pydantic import TypeAdapter, ValidationError
@@ -200,7 +241,12 @@ async def live_browser_session_key(request: Request) -> tuple[str, UserAPIKeyAut
     from litellm.proxy.auth.auth_checks import ExperimentalUIJWTToken, get_key_object
     from litellm.proxy.proxy_server import prisma_client, proxy_logging_obj, user_api_key_cache
 
-    user_id, session_key = _session_identity_from_cookie(request)
+    user_id, session_key, login_method = _browser_session_cookie(request)
+    if user_id is not None and login_method == "iap":
+        if not allow_iap:
+            return None
+        verified: Final = await _verify_iap_browser_session(request, user_id)
+        return (user_id, verified) if verified is not None else None
     if not user_id or not session_key or prisma_client is None:
         return None
     try:
@@ -227,14 +273,14 @@ async def live_browser_session_key(request: Request) -> tuple[str, UserAPIKeyAut
     return (user_id, auth) if expires > datetime.now(timezone.utc) else None
 
 
-async def live_browser_session(request: Request) -> tuple[str, str | None] | None:
+async def live_browser_session(request: Request, *, allow_iap: bool = True) -> tuple[str, str | None] | None:
     """``(cookie user_id, session key user_id)`` when the dashboard cookie's session key is still live, else None."""
-    session: Final = await live_browser_session_key(request)
+    session: Final = await live_browser_session_key(request, allow_iap=allow_iap)
     return None if session is None else (session[0], session[1].user_id)
 
 
-async def get_authenticated_browser_user_id(request: Request) -> str | None:
-    session: Final = await live_browser_session(request)
+async def get_authenticated_browser_user_id(request: Request, *, allow_iap: bool = True) -> str | None:
+    session: Final = await live_browser_session(request, allow_iap=allow_iap)
     return session[0] if session is not None and session[0] == session[1] else None
 
 
@@ -243,7 +289,7 @@ async def _byok_session_auth(request: Request) -> UserAPIKeyAuth:
     re-resolved against the DB so a revoked (logged-out) session cannot
     authorize BYOK writes. Programmatic BYOK management uses
     ``POST /v1/mcp/server/{id}/user-credential`` instead."""
-    user_id, session_key = _session_identity_from_cookie(request)
+    user_id, session_key = await browser_session_identity(request)
     if not user_id:
         raise HTTPException(status_code=401, detail="login_required")
     if not await _session_key_is_live(session_key):

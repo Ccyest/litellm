@@ -12675,6 +12675,69 @@ def test_mcp_session_authorize_rejects_invalid_registration_or_pkce(monkeypatch,
     assert minted == []
 
 
+@pytest.mark.parametrize("endpoint", ["/authorize", "/authorize/complete"])
+def test_native_client_proxy_grant_rejects_an_iap_browser_session(
+    monkeypatch: pytest.MonkeyPatch, endpoint: str
+) -> None:
+    from secrets import token_bytes
+    from urllib.parse import urlparse
+
+    import jwt
+
+    from litellm.proxy import proxy_server
+    from litellm.proxy._types import UserAPIKeyAuth
+
+    client, session_cookie, minted = _native_client_app(monkeypatch)
+    redirect_uri: Final = "http://127.0.0.1:51234/callback"
+    registered: Final = client.post("/register", json={"redirect_uris": [redirect_uri]})
+    assert registered.status_code == 201, registered.text
+    params: Final = {
+        "response_type": "code",
+        "client_id": registered.json()["client_id"],
+        "redirect_uri": redirect_uri,
+        "code_challenge": _s256("v" * 43),
+        "code_challenge_method": "S256",
+        "resource": "http://testserver",
+    }
+    client.cookies.set("token", session_cookie)
+    consent: Final = client.get("/authorize", params=params, follow_redirects=False)
+    assert consent.status_code == 200, consent.text
+    flow: Final = _consent_flow_handle(consent.text)
+
+    monkeypatch.setattr(
+        proxy_server,
+        "general_settings",
+        {**proxy_server.general_settings, "enable_jwt_auth": True, "litellm_key_header_name": "x-iap-assertion"},
+    )
+    claims: Final = {"sub": "u1"}
+    assertion: Final = jwt.encode(claims, token_bytes(32), algorithm="HS256")
+    identity: Final = UserAPIKeyAuth(user_id="u1", jwt_claims=claims)
+    monkeypatch.setattr(
+        "litellm.proxy.auth.user_api_key_auth.user_api_key_auth_builder", AsyncMock(return_value=identity)
+    )
+    client.cookies.set(
+        "token",
+        jwt.encode(
+            {"user_id": "u1", "login_method": "iap", "exp": 4102444800}, _NATIVE_CLIENT_MASTER_KEY, algorithm="HS256"
+        ),
+    )
+    headers: Final = {"x-iap-assertion": assertion}
+    if endpoint == "/authorize":
+        refused: Final = client.get(endpoint, params=params, headers=headers, follow_redirects=False)
+        assert refused.status_code == 303, refused.text
+        assert urlparse(refused.headers["location"]).path == "/sso/key/generate"
+    else:
+        completion: Final = client.post(
+            endpoint,
+            data={"flow": flow, "decision": "approve", "team_id": "team-b"},
+            headers=headers,
+            follow_redirects=False,
+        )
+        assert completion.status_code == 401, completion.text
+        assert completion.json()["error"] == "login_required"
+    assert minted == []
+
+
 def test_native_client_login_walks_discovery_consent_token_refresh_and_revoke(monkeypatch):
     """The whole ``lite login --pkce`` server side over the real router: a Go CLI reads the versioned
     discovery document, registers a loopback public client, the signed-in user consents to a team,

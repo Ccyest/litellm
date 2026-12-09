@@ -3,6 +3,7 @@ import copy
 import itertools
 import json
 import re
+import secrets
 import time
 from collections import OrderedDict
 from collections.abc import Iterable, Mapping, MutableMapping, Sequence
@@ -1820,7 +1821,13 @@ def _tenant_service_name(user_api_key_dict: UserAPIKeyAuth) -> str | None:
     )
 
 
-def litellm_auth_header_name(headers: Headers) -> str:
+def configured_proxy_auth_header(headers: Headers, configured: object) -> str | None:
+    return configured.lower() if isinstance(configured, str) and configured in headers else None
+
+
+def litellm_auth_header_name(headers: Headers, configured: object = None) -> str:
+    if (selected := configured_proxy_auth_header(headers, configured)) is not None:
+        return selected
     if "x-litellm-api-key" in headers:
         return "x-litellm-api-key"
     if "authorization" in headers:
@@ -1828,10 +1835,14 @@ def litellm_auth_header_name(headers: Headers) -> str:
     return "x-api-key"
 
 
-def forwarded_anthropic_oauth_token(headers: Headers) -> str | None:
+def forwarded_anthropic_oauth_token(headers: Headers, litellm_key_header_name: object = None) -> str | None:
     from litellm.llms.anthropic.common_utils import anthropic_oauth_token_from_header
 
-    forwarded: Final = clean_headers(headers, authenticated_with_header=litellm_auth_header_name(headers))
+    forwarded: Final = clean_headers(
+        headers,
+        litellm_key_header_name=litellm_key_header_name,
+        authenticated_with_header=litellm_auth_header_name(headers, litellm_key_header_name),
+    )
     return next(
         (
             token
@@ -1840,6 +1851,33 @@ def forwarded_anthropic_oauth_token(headers: Headers) -> str | None:
         ),
         None,
     )
+
+
+async def forwarded_request_anthropic_oauth_token(request: Request, settings: Mapping[str, object]) -> str | None:
+    token: Final = forwarded_anthropic_oauth_token(request.headers, settings.get("litellm_key_header_name"))
+    if token is not None and await _is_iap_provider_credential(request, settings, token):
+        return None
+    return token
+
+
+async def _is_iap_provider_credential(request: Request, settings: Mapping[str, object], value: str) -> bool:
+    from litellm.proxy.auth.user_api_key_auth import has_iap_jwt  # noqa: PLC0415  # proxy auth imports this module
+
+    if not _forwards_llm_provider_auth_headers(settings) or not has_iap_jwt(request, settings):
+        return False
+
+    from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import (  # noqa: PLC0415  # MCP auth imports this module
+        _bearer_is_litellm_credential,  # pyright: ignore[reportPrivateUsage]  # shared credential classification
+        _normalize_caller_admission_credential,  # pyright: ignore[reportPrivateUsage]  # shared credential normalization
+    )
+
+    token: Final = _normalize_caller_admission_credential(value)
+    iap_header: Final = configured_proxy_auth_header(request.headers, settings.get("litellm_key_header_name"))
+    if iap_header is not None and secrets.compare_digest(
+        token.encode(), _normalize_caller_admission_credential(request.headers[iap_header]).encode()
+    ):
+        return True
+    return await _bearer_is_litellm_credential(token)
 
 
 class _SupportsLower(Protocol):
@@ -1874,8 +1912,17 @@ def clean_headers(
         if litellm_key_header_name is not None
         else None
     )
+    separate_configured_credential: Final = (
+        authenticated_with_header is not None and authenticated_with_header.lower() == litellm_key_lower
+    )
     for header, value in headers.items():
         header_lower = header.lower()
+        if matches_proxy_key_header(header, litellm_key_lower):
+            continue
+
+        if header_lower == "authorization" and forward_llm_provider_auth_headers and separate_configured_credential:
+            clean_headers[header] = value
+            continue
 
         if header_lower == "authorization" and (is_anthropic_oauth_key(value) or is_chatgpt_oauth_key(value)):
             if authenticated_with_header is None or authenticated_with_header.lower() != "authorization":
@@ -1888,18 +1935,13 @@ def clean_headers(
             ):
                 clean_headers[header] = value
         elif forward_llm_provider_auth_headers and header_lower in _SPECIAL_HEADERS_CACHE:
-            if litellm_key_lower and header_lower == litellm_key_lower:
-                continue
             if header_lower == "authorization":
                 continue
             # Never forward x-litellm-api-key (it's for proxy auth only)
             if header_lower == "x-litellm-api-key":
                 continue
             clean_headers[header] = value
-        # Check if header should be excluded: either in special headers cache or matches custom litellm key
-        elif header_lower not in _SPECIAL_HEADERS_CACHE and (
-            litellm_key_lower is None or header_lower != litellm_key_lower
-        ):
+        elif header_lower not in _SPECIAL_HEADERS_CACHE:
             clean_headers[header] = value
     return clean_headers
 
@@ -1948,6 +1990,14 @@ def _is_credential_header(header: str) -> bool:
     return header.lower().removeprefix("x-pass-") in _CREDENTIAL_HEADER_NAMES
 
 
+def configured_proxy_key_header() -> str | None:
+    from litellm.proxy import proxy_server
+
+    settings: Final = as_str_mapping(attribute_or_none(proxy_server, "general_settings"))
+    configured: Final = settings.get("litellm_key_header_name") if settings is not None else None
+    return configured.lower() if isinstance(configured, str) else None
+
+
 def redact_credential_headers(headers: Mapping[str, str]) -> Mapping[str, str]:
     """Return a copy of `headers` with credential-bearing values masked.
 
@@ -1961,13 +2011,49 @@ def redact_credential_headers(headers: Mapping[str, str]) -> Mapping[str, str]:
     The returned object is a plain dict; guardrail hooks stamp their own headers onto
     the stored copy and the logging callbacks JSON-serialize it.
     """
+    custom: Final = configured_proxy_key_header()
     return {
-        header: (REDACTED_HEADER_VALUE if _is_credential_header(header) else value) for header, value in headers.items()
+        header: (
+            REDACTED_HEADER_VALUE
+            if _is_credential_header(header) or matches_proxy_key_header(header, custom)
+            else value
+        )
+        for header, value in headers.items()
+    }
+
+
+def matches_proxy_key_header(header: str, configured: object) -> bool:
+    name: Final = header.lower()
+    return name == configured or name.removeprefix("x-pass-") == configured
+
+
+def without_configured_proxy_header(headers: Mapping[str, str], configured: str | None) -> dict[str, str]:
+    return {name: value for name, value in headers.items() if not matches_proxy_key_header(name, configured)}
+
+
+def passthrough_request_headers(
+    request: Request, headers: Mapping[str, str]
+) -> dict[str, str]:  # mutable-ok: the passthrough relay removes and merges headers in this copy
+    from litellm.proxy import proxy_server
+    from litellm.proxy.auth.user_api_key_auth import has_iap_jwt
+
+    settings: Final = as_str_mapping(attribute_or_none(proxy_server, "general_settings")) or {}
+    cookie_header: Final = "cookie" if has_iap_jwt(request, settings) else None
+    configured: Final = configured_proxy_key_header()
+    return {
+        name: value
+        for name, value in headers.items()
+        if not matches_proxy_key_header(name, configured) and not matches_proxy_key_header(name, cookie_header)
     }
 
 
 def without_credential_headers(headers: Mapping[str, str]) -> Mapping[str, str]:
-    return {header: value for header, value in headers.items() if not _is_credential_header(header)}
+    custom: Final = configured_proxy_key_header()
+    return {
+        header: value
+        for header, value in headers.items()
+        if not _is_credential_header(header) and not matches_proxy_key_header(header, custom)
+    }
 
 
 class TenantLoggingMetadata(TypedDict):
@@ -3097,13 +3183,12 @@ def _cleaned_request_headers(
     *,
     allow_client_message_redaction_opt_out: bool,
 ) -> Mapping[str, str]:
+    custom_header: Final = general_settings.get("litellm_key_header_name") if general_settings is not None else None
     headers: Final = clean_headers(
         request.headers,
-        litellm_key_header_name=(
-            general_settings.get("litellm_key_header_name") if general_settings is not None else None
-        ),
+        litellm_key_header_name=custom_header,
         forward_llm_provider_auth_headers=_forwards_llm_provider_auth_headers(general_settings),
-        authenticated_with_header=litellm_auth_header_name(request.headers),
+        authenticated_with_header=litellm_auth_header_name(request.headers, custom_header),
     )
     _strip_untrusted_request_header_controls(
         headers,
@@ -3195,9 +3280,14 @@ async def add_litellm_data_to_request(
             if _mk.startswith("user_api_key_"):
                 del _user_metadata[_mk]
 
-    _raw_headers: Final[dict[str, str]] = RedactedDict(safe_get_request_headers(request))
-
     general_settings_view: Final = as_str_mapping(general_settings)
+    configured: Final = general_settings_view.get("litellm_key_header_name") if general_settings_view else None
+    custom_header: Final = configured.lower() if isinstance(configured, str) else None
+    _raw_headers: Final = RedactedDict(
+        {name: value for name, value in request.headers.items() if not matches_proxy_key_header(name, custom_header)}
+        if custom_header is not None
+        else safe_get_request_headers(request)
+    )
     forward_llm_auth: Final = _forwards_llm_provider_auth_headers(general_settings)
     _headers: Final[dict[str, str]] = dict(
         _cleaned_request_headers(
@@ -3206,6 +3296,13 @@ async def add_litellm_data_to_request(
             allow_client_message_redaction_opt_out=_allow_client_message_redaction_opt_out,
         )
     )
+    if general_settings_view is not None and forward_llm_auth:
+        for name in ("authorization", "x-api-key"):
+            provider_credential = _headers.get(name)
+            if provider_credential is not None and await _is_iap_provider_credential(
+                request, general_settings_view, provider_credential
+            ):
+                _headers.pop(name)
     _logging_safe_headers: Final = _logging_safe_headers_from(_headers)
     verbose_proxy_logger.debug("Request Headers: %s", _logging_safe_headers)
     verbose_proxy_logger.debug("Raw Headers: %s", _raw_headers)

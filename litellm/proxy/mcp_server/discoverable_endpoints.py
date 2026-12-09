@@ -498,7 +498,7 @@ async def _session_cookie_user_id(request: Request) -> str | None:
         get_authenticated_browser_user_id,
     )
 
-    return await get_authenticated_browser_user_id(request)
+    return await get_authenticated_browser_user_id(request, allow_iap=False)
 
 
 async def _connected_moyai_url() -> str | None:

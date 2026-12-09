@@ -5,6 +5,7 @@ import json
 import logging
 import os
 import time
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -12,6 +13,7 @@ from collections.abc import Mapping
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import jwt
 import pytest
 from botocore.credentials import Credentials
 from fastapi import Request
@@ -6712,6 +6714,25 @@ def test_forwarded_anthropic_oauth_token_follows_chats_forwarding_rule(
     assert forwarded_anthropic_oauth_token(Headers(headers)) == expected_token
 
 
+def test_forwarded_anthropic_oauth_token_uses_configured_proxy_auth_header() -> None:
+    subscription: Final = "-".join(("sk", "ant", "oat", "caller"))
+    headers: Final = Headers({"authorization": f"Bearer {subscription}", "x-iap-assertion": "assertion"})
+
+    assert forwarded_anthropic_oauth_token(headers, "X-Iap-Assertion") == subscription
+
+
+@pytest.mark.parametrize("header_name", ["Authorization", "X-Api-Key"])
+def test_configured_proxy_auth_header_is_removed_even_when_it_looks_like_a_provider_credential(
+    header_name: str,
+) -> None:
+    subscription: Final = "-".join(("sk", "ant", "oat", "caller"))
+    headers: Final = Headers({header_name: f"Bearer {subscription}", "anthropic-version": "2023-06-01"})
+
+    assert clean_headers(headers, litellm_key_header_name=header_name, forward_llm_provider_auth_headers=True) == {
+        "anthropic-version": "2023-06-01"
+    }
+
+
 def test_clean_headers_strips_x_api_key_when_byok_enabled_but_x_api_key_was_auth_header():
     """
     Anti-replay regression: even when forward_llm_provider_auth_headers=True,
@@ -8417,6 +8438,63 @@ def test_redact_credential_headers_classifies_each_header(header, expected_redac
 
     assert redacted[header] == ("***REDACTED***" if expected_redacted else "secret-value")
     assert headers[header] == "secret-value"
+
+
+def test_configured_proxy_header_is_stripped_and_redacted(monkeypatch):
+    from litellm.proxy import proxy_server
+    from litellm.proxy.litellm_pre_call_utils import litellm_auth_header_name, redact_credential_headers
+
+    configured = "X-Iap-Assertion"
+    monkeypatch.setattr(proxy_server, "general_settings", {"litellm_key_header_name": configured})
+    assertion = uuid.uuid4().hex
+    auth = f"Bearer {uuid.uuid4().hex}"
+    headers = Headers({configured: assertion, "X-Pass-X-Iap-Assertion": assertion, "Authorization": auth})
+    selected = litellm_auth_header_name(headers, configured)
+
+    assert selected == configured.lower()
+    assert clean_headers(headers, configured, True, selected) == {"authorization": auth}
+    assert redact_credential_headers(dict(headers)) == dict.fromkeys(headers, "***REDACTED***")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("prefix", ["", "Bearer "], ids=["bare", "bearer"])
+async def test_iap_provider_forwarding_removes_proxy_credentials(
+    prefix: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.proxy import proxy_server
+
+    proxy_credential: Final = "-".join(("sk", "ant", "oat", uuid.uuid4().hex))
+    provider_credential: Final = uuid.uuid4().hex
+    assertion: Final = jwt.encode({"sub": "iap-user"}, os.urandom(32), algorithm="HS256")
+    monkeypatch.setattr(proxy_server, "master_key", proxy_credential)
+    request: Final = Request({
+        "type": "http",
+        "method": "POST",
+        "path": "/v1/messages",
+        "headers": [
+            (b"x-iap-assertion", assertion.encode()),
+            (b"authorization", f"{prefix}{proxy_credential}".encode()),
+            (b"x-api-key", f"{prefix}{proxy_credential}".encode()),
+            (b"x-provider-control", provider_credential.encode()),
+        ],
+    })
+
+    result: Final = await add_litellm_data_to_request(
+        data={"model": "claude-sonnet-5", "messages": [{"role": "user", "content": "hello"}]},
+        request=request,
+        user_api_key_dict=UserAPIKeyAuth(user_id="iap-user"),
+        proxy_config=MagicMock(),
+        general_settings={
+            "enable_jwt_auth": True,
+            "litellm_key_header_name": "x-iap-assertion",
+            "forward_llm_provider_auth_headers": True,
+            "forward_client_headers_to_llm_api": True,
+        },
+    )
+
+    assert result["headers"] == {"x-provider-control": provider_credential}
+    assert "api_key" not in result
+    assert "provider_specific_header" not in result
 
 
 @pytest.mark.asyncio

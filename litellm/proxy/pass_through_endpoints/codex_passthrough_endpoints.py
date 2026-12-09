@@ -43,7 +43,12 @@ from litellm.proxy.common_utils.http_parsing_utils import (
     get_client_requested_model,
     read_request_body,  # pyright: ignore[reportUnknownVariableType]  # returns a bare dict, validated at the call
 )
-from litellm.proxy.litellm_pre_call_utils import should_auto_drop_params_for_agentic_cli
+from litellm.proxy.litellm_pre_call_utils import (
+    configured_proxy_auth_header,
+    configured_proxy_key_header,
+    matches_proxy_key_header,
+    should_auto_drop_params_for_agentic_cli,
+)
 from litellm.proxy.pass_through_endpoints.pass_through_endpoints import pass_through_request
 from litellm.proxy.response_api_endpoints.endpoints import responses_api
 from litellm.responses.additional_tools import with_additional_tools_hoisted
@@ -323,7 +328,8 @@ async def _serves_through_litellm(
 
 
 def _gateway_token(request: Request) -> str:
-    gateway_parts: Final = request.headers.get("x-litellm-api-key", "").split()
+    header: Final = configured_proxy_auth_header(request.headers, configured_proxy_key_header())
+    gateway_parts: Final = request.headers.get(header or "x-litellm-api-key", "").split()
     return (
         gateway_parts[-1]
         if len(gateway_parts) == 1 or (len(gateway_parts) == 2 and gateway_parts[0].lower() == "bearer")
@@ -337,7 +343,14 @@ def _chatgpt_bearer(request: Request) -> str:
 
 
 def _forwarded_headers(request: Request) -> Mapping[str, str]:
-    return MappingProxyType({name: value for name, value in request.headers.items() if name in _HEADERS})
+    configured: Final = configured_proxy_key_header()
+    return MappingProxyType(
+        {
+            name: value
+            for name, value in request.headers.items()
+            if name in _HEADERS and not matches_proxy_key_header(name, configured)
+        }
+    )
 
 
 async def native_turn_serves_through_litellm(

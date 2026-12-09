@@ -126,7 +126,7 @@ async def _session_user(request: Request) -> str | None:
         get_authenticated_browser_user_id,
     )
 
-    return await get_authenticated_browser_user_id(request)
+    return await get_authenticated_browser_user_id(request, allow_iap=False)
 
 
 async def _load_user(user_id: str) -> LiteLLM_UserTable | None:

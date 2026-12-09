@@ -435,7 +435,7 @@ async def _forwards_subscription_oauth(
     from litellm.llms.anthropic.common_utils import is_anthropic_oauth_key
     from litellm.proxy.litellm_pre_call_utils import (
         caller_alias_target,
-        forwarded_anthropic_oauth_token,
+        forwarded_request_anthropic_oauth_token,
         pre_call_served_model,
     )
 
@@ -483,10 +483,11 @@ async def _forwards_subscription_oauth(
             for field in ("fallbacks", "context_window_fallbacks", "content_policy_fallbacks")
         ):
             return False
-    if forwarded_anthropic_oauth_token(request.headers) is None:
+    general_settings: Final = general_settings_view()
+    if await forwarded_request_anthropic_oauth_token(request, general_settings) is None:
         return False
     prepared_model: Final = resolve_inference_model(
-        caller_alias_target(model, valid_token, llm_router), general_settings_view(), user_model_view()
+        caller_alias_target(model, valid_token, llm_router), general_settings, user_model_view()
     )
     if not isinstance(prepared_model, str):
         return False
@@ -496,6 +497,11 @@ async def _forwards_subscription_oauth(
         hierarchical_settings.get("model_group_alias") if hierarchical_settings is not None else None,
     )
     if llm_router is not None:
+        deployments: Final = llm_router.registry().deployments(
+            served_model, source="routable", team_id=valid_token.team_id
+        )
+        if any(deployment["litellm_params"].get("oauth_client_credentials") for deployment in deployments):
+            return False
         upstreams: Final = llm_router.registry().resolve(served_model, kind="upstreams", team_id=valid_token.team_id)
         return bool(upstreams) and all(provider == "anthropic" for _, provider in upstreams)
     try:

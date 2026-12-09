@@ -1994,3 +1994,53 @@ async def test_authenticated_browser_identity_checks_embedded_session(
     )
     request: Final = Request({"type": "http", "headers": [(b"cookie", ("token=" + cookie).encode())]})
     assert await get_authenticated_browser_user_id(request) == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["user", "mapped-key", "auto-registered-key", "route-denied"])
+async def test_mcp_browser_iap_requires_a_keyless_identity_with_route_access(
+    monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    from secrets import token_bytes, token_hex
+
+    import jwt
+    from starlette.requests import Request
+
+    from litellm.proxy import proxy_server
+    from litellm.proxy.mcp_server.byok_oauth_endpoints import get_authenticated_browser_user_id
+
+    secret: Final = token_hex(32)
+    monkeypatch.setattr(proxy_server, "master_key", secret)
+    monkeypatch.setattr(
+        proxy_server, "general_settings", {"enable_jwt_auth": True, "litellm_key_header_name": "x-iap-assertion"}
+    )
+    claims: Final = {"sub": "alice"}
+    assertion: Final = jwt.encode(claims, token_bytes(32), algorithm="HS256")
+    cookie: Final = jwt.encode({"user_id": "alice", "login_method": "iap", "exp": 4102444800}, secret, algorithm="HS256")
+    request: Final = Request({
+        "type": "http",
+        "method": "POST",
+        "path": "/v1/mcp/oauth/authorize",
+        "headers": [(b"cookie", f"token={cookie}".encode()), (b"x-iap-assertion", assertion.encode())],
+    })
+    identity: Final = UserAPIKeyAuth(
+        user_id="alice",
+        jwt_claims=claims,
+        api_key=token_hex(32) if case == "auto-registered-key" else None,
+        allowed_routes=["/user/info"] if case == "route-denied" else None,
+    )
+    identity.via_virtual_key = case == "mapped-key"
+    with patch("litellm.proxy.auth.user_api_key_auth.user_api_key_auth_builder", AsyncMock(return_value=identity)):
+        if case == "user":
+            assert await get_authenticated_browser_user_id(request) == "alice"
+            assert (await _byok_session_auth(request)).user_id == "alice"
+        else:
+            if case == "route-denied":
+                with pytest.raises(HTTPException) as delegation:
+                    await get_authenticated_browser_user_id(request)
+                assert delegation.value.status_code == 403
+            else:
+                assert await get_authenticated_browser_user_id(request) is None
+            with pytest.raises(HTTPException) as byok:
+                await _byok_session_auth(request)
+            assert byok.value.status_code == (403 if case == "route-denied" else 401)
