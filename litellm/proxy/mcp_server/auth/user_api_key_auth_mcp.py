@@ -2362,18 +2362,18 @@ class MCPRequestHandler:
             #########################################################
             # Check end_user permissions if end_user_id is set
             #########################################################
-            has_end_user: Final = bool(user_api_key_auth and user_api_key_auth.end_user_id)
+            end_user_id: Final = user_api_key_auth.end_user_id if user_api_key_auth else None
             allowed_mcp_servers_for_end_user: Final = (
-                await MCPRequestHandler._get_allowed_mcp_servers_for_end_user(user_api_key_auth) if has_end_user else []
+                await MCPRequestHandler._get_allowed_mcp_servers_for_end_user(user_api_key_auth) if end_user_id else []
             )
             if (
-                has_end_user
+                end_user_id
                 and not allowed_mcp_servers_for_end_user
                 and general_settings.get("require_end_user_mcp_access_defined", False)
             ):
                 verbose_logger.debug(
                     "require_end_user_mcp_access_defined=True and end_user %s has no MCP permissions - blocking MCP access",
-                    user_api_key_auth.end_user_id,
+                    end_user_id,
                 )
                 return MCPServerAccess(server_ids=(), scope="scoped")
             end_user_restricts: Final = bool(allowed_mcp_servers_for_end_user)
