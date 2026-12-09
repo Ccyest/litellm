@@ -166,6 +166,8 @@ from litellm.proxy.auth.auth_utils import (
     client_side_s3_bucket_check,
     get_request_route,
     is_request_body_safe,
+    non_admin_oci_key_file_allowed,
+    stored_fallbacks_set_oci_key_file,
 )
 from litellm.proxy.auth.route_checks import RouteChecks
 from litellm.proxy.bug_report_config import build_proxy_bug_report
@@ -1379,6 +1381,18 @@ async def hierarchical_router_settings_updates(
     )
     if router_settings is None:
         return MappingProxyType({})
+    if (
+        user_api_key_dict.user_role != LitellmUserRoles.PROXY_ADMIN.value
+        and stored_fallbacks_set_oci_key_file(router_settings)
+        and not non_admin_oci_key_file_allowed()
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "error": "A stored router_settings fallback target sets oci_key_file, which only a proxy "
+                "admin's key can use. A proxy admin configures it on the deployment."
+            },
+        )
 
     # If router_settings found (from key or team), apply them
     # Pass settings as per-request overrides instead of creating a new Router

@@ -127,6 +127,7 @@ from litellm.proxy.auth.auth_checks import (  # noqa: F401  # legacy module expo
 from litellm.proxy.auth.auth_utils import (
     enforce_batch_limits_are_admin_only,
     enforce_output_token_estimates_are_admin_only,
+    enforce_stored_oci_key_file_fallbacks_are_admin_only,
     enforce_vector_store_index_grants_are_admin_only,
 )
 from litellm.proxy.auth.customer_hierarchy_auth import validate_required_customer_headers_metadata
@@ -1956,6 +1957,7 @@ async def new_team(
                         },
                     )
 
+        enforce_stored_oci_key_file_fallbacks_are_admin_only(getattr(data, "router_settings", None), user_api_key_dict)
         enforce_output_token_estimates_are_admin_only(
             data=data,
             existing_metadata=None,
@@ -2838,6 +2840,11 @@ async def update_team(
             validate_semantic_cache_metadata(requested_metadata, _existing_team_metadata)
         validate_required_customer_headers_metadata(
             _TEAM_METADATA_ADAPTER.validate_python(getattr(data, "metadata", None) or {})
+        )
+        enforce_stored_oci_key_file_fallbacks_are_admin_only(
+            getattr(data, "router_settings", None),
+            user_api_key_dict,
+            existing_router_settings=getattr(existing_team_row, "router_settings", None),
         )
         enforce_output_token_estimates_are_admin_only(
             data=data,

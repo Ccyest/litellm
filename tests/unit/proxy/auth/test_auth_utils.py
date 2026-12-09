@@ -7140,3 +7140,128 @@ def test_only_proxy_admins_enable_budget_throttle_on_a_key(
         enforce_budget_throttle_is_admin_only(data=request, stored_throttle=stored, user_api_key_dict=caller)
     assert rejection.value.status_code == 403
     assert rejection.value.detail == {"error": "Only proxy admins can enable throttle_on_budget_exceeded on a key."}
+
+
+_CALLER_KEY_FILE: Final = "/keys/caller.pem"
+
+
+@pytest.mark.parametrize(
+    ("route", "body", "refused"),
+    [
+        ("/chat/completions", {"oci_key_file": _CALLER_KEY_FILE}, True),
+        ("/v1/embeddings", {"oci_key_file": _CALLER_KEY_FILE}, True),
+        ("/chat/completions", {"fallbacks": [{"model": "oci-backup", "oci_key_file": _CALLER_KEY_FILE}]}, True),
+        (
+            "/chat/completions",
+            {"router_settings_override": {"fallbacks": [{"model": "oci-backup", "oci_key_file": _CALLER_KEY_FILE}]}},
+            True,
+        ),
+        (
+            "/chat/completions",
+            {
+                "user_config": {
+                    "model_list": [{"model_name": "m", "litellm_params": {"oci_key_file": _CALLER_KEY_FILE}}]
+                }
+            },
+            True,
+        ),
+        (
+            "/chat/completions",
+            {"user_config": {"fallbacks": [{"m": [{"model": "oci-backup", "oci_key_file": _CALLER_KEY_FILE}]}]}},
+            True,
+        ),
+        ("/chat/completions", {"oci_key_file": ""}, False),
+        ("/chat/completions", {"metadata": {"oci_key_file": _CALLER_KEY_FILE}}, False),
+        ("/chat/completions", {"litellm_params": {"oci_key_file": _CALLER_KEY_FILE}}, False),
+        ("/chat/completions", {"fallbacks": ["oci-backup"]}, False),
+        ("/model/new", {"oci_key_file": _CALLER_KEY_FILE}, False),
+        ("/health/test_connection", {"oci_key_file": _CALLER_KEY_FILE}, False),
+    ],
+)
+@pytest.mark.parametrize("allow_non_admin_oci_key_file", [False, True])
+def test_request_bodies_cannot_set_the_oci_key_file(
+    route: str, body: dict[str, object], refused: bool, allow_non_admin_oci_key_file: bool
+) -> None:
+    general_settings: Final = {
+        "allow_client_side_credentials": True,
+        "allow_non_admin_oci_key_file": allow_non_admin_oci_key_file,
+    }
+    if refused and not allow_non_admin_oci_key_file:
+        with pytest.raises(ValueError, match="oci_key_file"):
+            is_request_body_safe(body, general_settings, None, "oci-model", route=route)
+    else:
+        assert is_request_body_safe(body, general_settings, None, "oci-model", route=route) is True
+
+
+def test_carries_client_side_overrides_detects_oci_key_file_even_when_globally_allowed() -> None:
+    from litellm.proxy.auth.auth_utils import carries_client_side_overrides
+
+    with patch(  # test-quality-ok: verifies global opt-out does not leak into scoped general_settings={}
+        "litellm.proxy.proxy_server.general_settings", {"allow_non_admin_oci_key_file": True}
+    ):
+        assert carries_client_side_overrides({"oci_key_file": _CALLER_KEY_FILE}) is True
+
+
+_STORED_KEY_FILE_FALLBACKS: Final = {
+    "fallbacks": [{"oci-model": [{"model": "oci-backup", "oci_key_file": _CALLER_KEY_FILE}]}]
+}
+
+
+@pytest.mark.parametrize(
+    ("router_settings", "role", "refused"),
+    [
+        (_STORED_KEY_FILE_FALLBACKS, "internal_user", True),
+        (
+            {"context_window_fallbacks": [{"oci-model": [{"model": "b", "oci_key_file": _CALLER_KEY_FILE}]}]},
+            "internal_user",
+            True,
+        ),
+        (_STORED_KEY_FILE_FALLBACKS, "proxy_admin", False),
+        ({"fallbacks": [{"oci-model": ["oci-backup"]}]}, "internal_user", False),
+        ({"fallbacks": [{"oci-model": [{"model": "oci-backup", "oci_key_file": ""}]}]}, "internal_user", False),
+        ({"num_retries": 2}, "internal_user", False),
+        (None, "internal_user", False),
+    ],
+)
+@pytest.mark.parametrize("allow_non_admin_oci_key_file", [False, True])
+def test_stored_router_settings_fallbacks_cannot_set_the_oci_key_file(
+    router_settings: dict[str, object] | None, role: str, refused: bool, allow_non_admin_oci_key_file: bool
+) -> None:
+    from litellm.proxy.auth.auth_utils import enforce_stored_oci_key_file_fallbacks_are_admin_only
+
+    caller: Final = UserAPIKeyAuth(user_id="u-1", user_role=role)
+    with patch(  # test-quality-ok: the proxy's settings global is where the opt-out lives
+        "litellm.proxy.proxy_server.general_settings", {"allow_non_admin_oci_key_file": allow_non_admin_oci_key_file}
+    ):
+        if refused and not allow_non_admin_oci_key_file:
+            with pytest.raises(HTTPException) as denied:
+                enforce_stored_oci_key_file_fallbacks_are_admin_only(router_settings, caller)
+            assert denied.value.status_code == 403
+        else:
+            enforce_stored_oci_key_file_fallbacks_are_admin_only(router_settings, caller)
+
+
+def test_stored_router_settings_fallbacks_allow_unchanged_oci_key_file_on_update() -> None:
+    from litellm.proxy.auth.auth_utils import enforce_stored_oci_key_file_fallbacks_are_admin_only
+
+    caller: Final = UserAPIKeyAuth(user_id="u-1", user_role="internal_user")
+    with patch(  # test-quality-ok: the proxy's settings global is where the opt-out lives
+        "litellm.proxy.proxy_server.general_settings", {"allow_non_admin_oci_key_file": False}
+    ):
+        enforce_stored_oci_key_file_fallbacks_are_admin_only(
+            _STORED_KEY_FILE_FALLBACKS, caller, existing_router_settings=_STORED_KEY_FILE_FALLBACKS
+        )
+        with pytest.raises(HTTPException) as denied:
+            enforce_stored_oci_key_file_fallbacks_are_admin_only(
+                {"fallbacks": [{"oci-model": [{"model": "oci-backup", "oci_key_file": "/keys/other.pem"}]}]},
+                caller,
+                existing_router_settings=_STORED_KEY_FILE_FALLBACKS,
+            )
+        assert denied.value.status_code == 403
+        with pytest.raises(HTTPException) as transferred:
+            enforce_stored_oci_key_file_fallbacks_are_admin_only(
+                {"fallbacks": [{"oci-model": [{"model": "oci-other", "oci_key_file": _CALLER_KEY_FILE}]}]},
+                caller,
+                existing_router_settings=_STORED_KEY_FILE_FALLBACKS,
+            )
+        assert transferred.value.status_code == 403
