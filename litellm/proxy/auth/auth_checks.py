@@ -5764,7 +5764,7 @@ async def can_key_call_model(
                 return can_object_call_model(
                     model=model,
                     llm_router=llm_router,
-                    models=models_from_groups,
+                    models=[*key_models, *models_from_groups],
                     team_model_aliases=valid_token.team_model_aliases,
                     team_id=valid_token.team_id,
                     key_model_aliases=key_model_aliases_for_auth_check(valid_token),

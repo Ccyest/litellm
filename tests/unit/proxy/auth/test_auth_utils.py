@@ -7140,3 +7140,236 @@ def test_only_proxy_admins_enable_budget_throttle_on_a_key(
         enforce_budget_throttle_is_admin_only(data=request, stored_throttle=stored, user_api_key_dict=caller)
     assert rejection.value.status_code == 403
     assert rejection.value.detail == {"error": "Only proxy admins can enable throttle_on_budget_exceeded on a key."}
+
+
+def _url_model_request(
+    *,
+    endpoint: object,
+    path_params: dict[str, object] | None = None,
+    query_params: dict[str, str] | None = None,
+    param_convertors: dict[str, object] | None = None,
+    scope_extra: dict[str, object] | None = None,
+) -> Request:
+    from types import SimpleNamespace
+    from urllib.parse import urlencode
+
+    route: Final = SimpleNamespace(param_convertors=param_convertors or {})
+    scope: Final[dict[str, object]] = {
+        "type": "http",
+        "method": "POST",
+        "path": "/",
+        "headers": [],
+        "query_string": urlencode(query_params or {}).encode(),
+        "path_params": path_params or {},
+        "endpoint": endpoint,
+        "route": route,
+        **(scope_extra or {}),
+    }
+    return Request(scope)
+
+
+@pytest.mark.parametrize(
+    ("endpoint_path", "param", "in_path", "route", "expected"),
+    [
+        (
+            "litellm.proxy.proxy_server:chat_completion",
+            "model",
+            True,
+            "/openai/deployments/forbidden-model/chat/completions",
+            ["allowed-model", "forbidden-model"],
+        ),
+        ("litellm.proxy.proxy_server:chat_completion", "model", False, "/chat/completions", ["allowed-model", "forbidden-model"]),
+        (
+            "litellm.proxy.proxy_server:completion",
+            "model",
+            True,
+            "/openai/deployments/forbidden-model/completions",
+            ["allowed-model", "forbidden-model"],
+        ),
+        (
+            "litellm.proxy.proxy_server:embeddings",
+            "model",
+            True,
+            "/openai/deployments/forbidden-model/embeddings",
+            ["allowed-model", "forbidden-model"],
+        ),
+        (
+            "litellm.proxy.proxy_server:async_queue_request",
+            "model",
+            True,
+            "/openai/deployments/forbidden-model/chat/completions",
+            ["allowed-model", "forbidden-model"],
+        ),
+        (
+            "litellm.proxy.image_endpoints.endpoints:image_generation",
+            "model",
+            True,
+            "/openai/deployments/forbidden-model/images/generations",
+            "forbidden-model",
+        ),
+        (
+            "litellm.proxy.image_endpoints.endpoints:image_edit_api",
+            "model",
+            True,
+            "/openai/deployments/forbidden-model/images/edits",
+            "forbidden-model",
+        ),
+        (
+            "litellm.proxy.google_endpoints.endpoints:google_generate_content",
+            "model_name",
+            True,
+            "/models/forbidden-model:generateContent",
+            "forbidden-model",
+        ),
+        (
+            "litellm.proxy.google_endpoints.endpoints:google_stream_generate_content",
+            "model_name",
+            True,
+            "/models/forbidden-model:streamGenerateContent",
+            "forbidden-model",
+        ),
+        (
+            "litellm.proxy.google_endpoints.endpoints:google_count_tokens",
+            "model_name",
+            True,
+            "/models/forbidden-model:countTokens",
+            "forbidden-model",
+        ),
+    ],
+)
+def test_get_model_from_request_includes_dispatched_url_model(
+    monkeypatch: pytest.MonkeyPatch,
+    endpoint_path: str,
+    param: str,
+    in_path: bool,
+    route: str,
+    expected: str | list[str],
+) -> None:
+    import importlib
+
+    module_name, attr_name = endpoint_path.split(":")
+    endpoint: Final[object] = getattr(importlib.import_module(module_name), attr_name)
+    monkeypatch.setattr(litellm, "check_url_model_against_key_models", True)
+    request: Final = _url_model_request(
+        endpoint=endpoint,
+        path_params={param: "forbidden-model"} if in_path else {},
+        query_params={} if in_path else {param: "forbidden-model"},
+        param_convertors={param: object()} if in_path else {},
+    )
+    models: Final = get_model_from_request(
+        request_data={"model": "allowed-model"},
+        route=route,
+        request=request,
+    )
+    assert models == expected
+
+
+def test_check_url_model_against_key_models_false_restores_prior_behavior(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy.common_utils.http_parsing_utils import dispatched_url_model
+    from litellm.proxy.proxy_server import chat_completion
+
+    monkeypatch.setattr(litellm, "check_url_model_against_key_models", False)
+    request: Final = _url_model_request(
+        endpoint=chat_completion,
+        path_params={"model": "forbidden-model"},
+        param_convertors={"model": object()},
+    )
+    assert dispatched_url_model(request, "allowed-model") is None
+    models: Final = get_model_from_request(
+        request_data={"model": "allowed-model"},
+        route="/openai/deployments/forbidden-model/chat/completions",
+        request=request,
+    )
+    assert models == "allowed-model"
+
+
+def test_dispatched_url_model_uses_resolved_group_alias_target(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.constants import URL_MODEL_ALIAS_TARGET_SCOPE_KEY
+    from litellm.proxy.common_utils.http_parsing_utils import dispatched_url_model
+    from litellm.proxy.proxy_server import chat_completion
+
+    monkeypatch.setattr(litellm, "check_url_model_against_key_models", True)
+    request: Final = _url_model_request(
+        endpoint=chat_completion,
+        path_params={"model": "alias-model"},
+        param_convertors={"model": object()},
+        scope_extra={URL_MODEL_ALIAS_TARGET_SCOPE_KEY: ("alias-model", "real-target-model")},
+    )
+    dispatched: Final = dispatched_url_model(request, "allowed-model")
+    assert dispatched is not None
+    assert dispatched.name == "alias-model"
+    assert dispatched.target == "real-target-model"
+    assert dispatched.group_alias == "applied"
+
+
+def test_dispatched_url_model_returns_none_when_completion_model_overrides(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy.common_utils.http_parsing_utils import dispatched_url_model
+
+    monkeypatch.setattr(litellm, "check_url_model_against_key_models", True)
+    monkeypatch.setattr(proxy_server, "general_settings_view", lambda: {"completion_model": "forced-model"})
+    request: Final = _url_model_request(
+        endpoint=proxy_server.chat_completion,
+        path_params={"model": "url-model"},
+        param_convertors={"model": object()},
+    )
+    assert dispatched_url_model(request, "body-model") is None
+
+
+def test_apply_model_name_aliases_applies_global_then_key_aliases(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy.common_utils.http_parsing_utils import apply_model_name_aliases
+
+    monkeypatch.setattr(litellm, "model_alias_map", {"public-alias": "intermediate-model"})
+    key: Final = UserAPIKeyAuth(aliases={"intermediate-model": "final-model"})
+    assert apply_model_name_aliases("public-alias", key) == "final-model"
+    assert apply_model_name_aliases("unmapped-model", key) == "unmapped-model"
+
+
+@pytest.mark.asyncio
+async def test_can_key_call_model_allows_mixed_direct_and_access_group_grants(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy.auth import auth_checks
+
+    async def fake_access_group_models(access_group_ids: list[str], prisma_client: object = None) -> list[str]:
+        return ["url-model"] if access_group_ids == ["grp-1"] else []
+
+    monkeypatch.setattr(auth_checks, "get_models_from_access_groups", fake_access_group_models)
+    token: Final = UserAPIKeyAuth(models=["body-model"], access_group_ids=["grp-1"])
+    assert await auth_checks.can_key_call_model(
+        model=["body-model", "url-model"],
+        llm_model_list=None,
+        valid_token=token,
+        llm_router=None,
+    ) is True
+
+
+def test_get_model_from_request_bodyless_azure_route_uses_only_resolved_url_target(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.constants import URL_MODEL_ALIAS_TARGET_SCOPE_KEY
+    from litellm.proxy.proxy_server import chat_completion
+
+    monkeypatch.setattr(litellm, "check_url_model_against_key_models", True)
+    request: Final = _url_model_request(
+        endpoint=chat_completion,
+        path_params={"model": "alias-model"},
+        param_convertors={"model": object()},
+        scope_extra={URL_MODEL_ALIAS_TARGET_SCOPE_KEY: ("alias-model", "real-target-model")},
+    )
+    assert (
+        get_model_from_request(
+            request_data={},
+            route="/openai/deployments/alias-model/chat/completions",
+            request=request,
+        )
+        == "real-target-model"
+    )
