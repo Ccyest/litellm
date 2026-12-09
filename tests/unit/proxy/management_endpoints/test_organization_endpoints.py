@@ -1,6 +1,7 @@
 import json
 from collections.abc import AsyncIterator, Mapping, Sequence
 from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 from types import MappingProxyType, SimpleNamespace
 from typing import TYPE_CHECKING, Final, cast
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -8,6 +9,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
+from pydantic import BaseModel
 
 from tests.unit.proxy.management_endpoints.jwt_key_mapping_doubles import (
     CascadingJWTMappingTable,
@@ -2246,3 +2248,181 @@ async def test_legacy_update_refuses_a_budget_reassignment_it_cannot_honor_and_s
         )
 
     assert (exc.value.status_code, saved_permissions) == (status_code, [])
+
+
+_GLOBAL_ADMIN_REFUSAL: Final = {
+    "error": "Only PROXY_ADMIN may modify the organization role of a user who is a global PROXY_ADMIN."
+}
+
+
+def _serve_member_delete_db(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    target_role: str,
+    target_is_member: bool,
+    target_on_org_team: bool = False,
+) -> tuple[AsyncMock, AsyncMock]:
+    from litellm.models.organization_membership import LiteLLM_OrganizationMembershipTable
+    from litellm.proxy._types import LiteLLM_TeamTable, LiteLLM_UserTable, Member
+    from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+
+    created_at: Final = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    caller_membership: Final = LiteLLM_OrganizationMembershipTable(
+        user_id="caller",
+        organization_id="org-1",
+        user_role="org_admin",
+        created_at=created_at,
+        updated_at=created_at,
+    )
+    target_membership: Final = LiteLLM_OrganizationMembershipTable(
+        user_id="target",
+        organization_id="org-1",
+        user_role="internal_user",
+        created_at=created_at,
+        updated_at=created_at,
+    )
+    membership_rows: Final = (caller_membership, target_membership) if target_is_member else (caller_membership,)
+    org_teams: Final = (
+        [
+            LiteLLM_TeamTable(
+                team_id="team-1",
+                organization_id="org-1",
+                members_with_roles=[Member(user_id="target", role="user")],
+            )
+        ]
+        if target_on_org_team
+        else []
+    )
+    user_rows: Final = {
+        "caller": LiteLLM_UserTable(
+            user_id="caller",
+            user_email="caller@example.test",
+            user_role="internal_user",
+            organization_memberships=[row for row in membership_rows if row.user_id == "caller"],
+        ),
+        "target": LiteLLM_UserTable(
+            user_id="target",
+            user_email="target@example.test",
+            user_role=target_role,
+            teams=["team-1"] if target_on_org_team else [],
+        ),
+    }
+
+    async def find_user(where: Mapping[str, str], include: object = None) -> LiteLLM_UserTable | None:
+        if "user_id" in where:
+            return user_rows.get(where["user_id"])
+        return next((row for row in user_rows.values() if row.user_email == where["user_email"]), None)
+
+    async def find_membership(where: Mapping[str, Mapping[str, str]]) -> LiteLLM_OrganizationMembershipTable | None:
+        key: Final = where["user_id_organization_id"]
+        return next(
+            (
+                row
+                for row in membership_rows
+                if (row.user_id, row.organization_id) == (key["user_id"], key["organization_id"])
+            ),
+            None,
+        )
+
+    async def delete_membership_row(where: Mapping[str, Mapping[str, str]]) -> SimpleNamespace | None:
+        return SimpleNamespace(user_id="target", organization_id="org-1") if target_is_member else None
+
+    delete_membership: Final = AsyncMock(side_effect=delete_membership_row)
+    remove_from_team: Final = AsyncMock()
+    mock_db: Final = SimpleNamespace(
+        litellm_usertable=SimpleNamespace(find_unique=find_user),
+        litellm_teamtable=SimpleNamespace(find_many=AsyncMock(return_value=org_teams)),
+        litellm_organizationtable=SimpleNamespace(find_unique=AsyncMock(return_value=SimpleNamespace())),
+        litellm_organizationmembership=SimpleNamespace(find_unique=find_membership, delete=delete_membership),
+    )
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", SimpleNamespace(db=mock_db, writer_db=mock_db))
+    monkeypatch.setattr("litellm.proxy.proxy_server.user_api_key_cache", UserApiKeyCache())
+    monkeypatch.setattr("litellm.proxy.proxy_server.proxy_logging_obj", None)
+    monkeypatch.setattr("litellm.proxy.management_endpoints.team_endpoints.team_member_delete", remove_from_team)
+    return delete_membership, remove_from_team
+
+
+def _member_delete_request(identifier: str) -> BaseModel:
+    from litellm.proxy._types import OrganizationMemberDeleteRequest
+
+    if identifier == "user_email":
+        return OrganizationMemberDeleteRequest(organization_id="org-1", user_email="target@example.test")
+    return OrganizationMemberDeleteRequest(organization_id="org-1", user_id="target")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("identifier", "target_role", "caller_role", "target_is_member", "target_on_org_team", "settings", "outcome"),
+    [
+        ("user_id", "proxy_admin", "org_admin", True, False, {}, "refused"),
+        ("user_email", "proxy_admin_viewer", "org_admin", True, False, {}, "refused"),
+        ("user_id", "proxy_admin", "proxy_admin", True, False, {}, "removed"),
+        ("user_email", "proxy_admin_viewer", "proxy_admin", True, False, {}, "removed"),
+        ("user_id", "internal_user", "org_admin", True, False, {}, "removed"),
+        ("user_id", "proxy_admin", "org_admin", False, False, {}, "noop"),
+        ("user_id", "proxy_admin", "org_admin", False, True, {}, "refused"),
+        ("user_email", "internal_user", "org_admin", False, False, {}, "noop"),
+        ("user_email", "internal_user", "org_admin", False, True, {}, "team_cleaned"),
+        ("user_id", "proxy_admin", "org_admin", True, False, {"allow_org_admin_global_admin_removal": True}, "removed"),
+    ],
+)
+async def test_organization_member_delete_applies_the_target_global_role(
+    monkeypatch: pytest.MonkeyPatch,
+    rust_auth_stores: RustAuthStores,
+    identifier: str,
+    target_role: str,
+    caller_role: str,
+    target_is_member: bool,
+    target_on_org_team: bool,
+    settings: dict[str, object],
+    outcome: str,
+) -> None:
+    rust_auth_stores.user.rows["caller"] = {
+        "user_id": "caller",
+        "user_role": caller_role,
+        "organization_memberships": [
+            {
+                "user_id": "caller",
+                "organization_id": "org-1",
+                "user_role": caller_role,
+                "created_at": "2026-01-01T00:00:00Z",
+                "updated_at": "2026-01-01T00:00:00Z",
+            },
+        ],
+    }
+    from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.management_endpoints import organization_endpoints
+
+    delete_membership, remove_from_team = _serve_member_delete_db(
+        monkeypatch,
+        target_role=target_role,
+        target_is_member=target_is_member,
+        target_on_org_team=target_on_org_team,
+    )
+    monkeypatch.setattr("litellm.proxy.proxy_server.general_settings", settings)
+    call: Final = organization_endpoints.organization_member_delete(
+        data=_member_delete_request(identifier),
+        user_api_key_dict=UserAPIKeyAuth(user_id="caller", user_role=caller_role),
+    )
+
+    if outcome == "refused":
+        with pytest.raises(HTTPException) as exc:
+            await call
+        assert (exc.value.status_code, exc.value.detail) == (403, _GLOBAL_ADMIN_REFUSAL)
+        delete_membership.assert_not_awaited()
+        remove_from_team.assert_not_awaited()
+    elif outcome == "noop":
+        assert await call is None
+        delete_membership.assert_not_awaited()
+        remove_from_team.assert_not_awaited()
+    elif outcome == "team_cleaned":
+        assert await call is None
+        remove_from_team.assert_awaited_once()
+        delete_membership.assert_awaited_once_with(
+            where={"user_id_organization_id": {"user_id": "target", "organization_id": "org-1"}}
+        )
+    else:
+        await call
+        delete_membership.assert_awaited_once_with(
+            where={"user_id_organization_id": {"user_id": "target", "organization_id": "org-1"}}
+        )

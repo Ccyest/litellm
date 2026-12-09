@@ -36,6 +36,7 @@ from litellm.proxy._types import (  # key request types; user request types; tea
     LiteLLM_BudgetTable,
     LiteLLM_TeamMembership,
     LiteLLM_UserTable,
+    LitellmUserRoles,
     ManagementEndpointLoggingPayload,
     Member,
     Span,
@@ -59,6 +60,23 @@ from litellm.repositories.team_membership_repository import TeamMembershipReposi
 from litellm.repositories.user_repository import UserRepository
 
 _BUDGET_DATA_MAPPING: Final = TypeAdapter(Mapping[str, object])
+GLOBAL_ADMIN_ROLES: Final = frozenset(
+    {LitellmUserRoles.PROXY_ADMIN.value, LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY.value}
+)
+
+
+def global_admin_removal_allowed() -> bool:
+    from litellm.proxy.proxy_server import general_settings_view
+
+    return general_settings_view().get("allow_org_admin_global_admin_removal") is True
+
+
+def global_admin_member_error(target_role: str | None, caller_role: str | None) -> str | None:
+    if target_role not in GLOBAL_ADMIN_ROLES or caller_role == LitellmUserRoles.PROXY_ADMIN.value:
+        return None
+    if global_admin_removal_allowed():
+        return None
+    return "Only PROXY_ADMIN may modify the organization role of a user who is a global PROXY_ADMIN."
 
 
 class _PrismaRecord(Protocol):

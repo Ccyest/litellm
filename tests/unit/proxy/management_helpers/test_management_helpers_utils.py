@@ -22,7 +22,12 @@ from litellm.proxy._types import (
     UserAPIKeyAuth,
 )
 from litellm.proxy.common_utils.timezone_utils import get_budget_reset_time
-from litellm.proxy.management_helpers.utils import add_new_member, reject_budget_windows, validate_budget_windows_update
+from litellm.proxy.management_helpers.utils import (
+    add_new_member,
+    global_admin_member_error,
+    reject_budget_windows,
+    validate_budget_windows_update,
+)
 from litellm.proxy.utils import PrismaClient
 
 
@@ -1762,3 +1767,50 @@ async def test_add_new_member_gives_a_new_user_the_default_budget_windows(new_me
         in (resets_before_call[window["budget_duration"]], resets_after_call[window["budget_duration"]])
         for window in windows
     )
+
+
+_GLOBAL_ADMIN_MEMBER_REFUSAL: Final = (
+    "Only PROXY_ADMIN may modify the organization role of a user who is a global PROXY_ADMIN."
+)
+
+
+@pytest.mark.parametrize(
+    ("target_role", "caller_role", "settings", "expected"),
+    [
+        (LitellmUserRoles.PROXY_ADMIN.value, None, {}, _GLOBAL_ADMIN_MEMBER_REFUSAL),
+        (LitellmUserRoles.PROXY_ADMIN.value, LitellmUserRoles.INTERNAL_USER.value, {}, _GLOBAL_ADMIN_MEMBER_REFUSAL),
+        (
+            LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY.value,
+            LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY.value,
+            {},
+            _GLOBAL_ADMIN_MEMBER_REFUSAL,
+        ),
+        (LitellmUserRoles.PROXY_ADMIN.value, LitellmUserRoles.PROXY_ADMIN.value, {}, None),
+        (LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY.value, LitellmUserRoles.PROXY_ADMIN.value, {}, None),
+        (None, LitellmUserRoles.INTERNAL_USER.value, {}, None),
+        ("org_admin", LitellmUserRoles.INTERNAL_USER.value, {}, None),
+        (LitellmUserRoles.INTERNAL_USER_VIEW_ONLY.value, LitellmUserRoles.INTERNAL_USER.value, {}, None),
+        (
+            LitellmUserRoles.PROXY_ADMIN.value,
+            LitellmUserRoles.INTERNAL_USER.value,
+            {"allow_org_admin_global_admin_removal": True},
+            None,
+        ),
+        (
+            LitellmUserRoles.PROXY_ADMIN.value,
+            LitellmUserRoles.INTERNAL_USER.value,
+            {"allow_org_admin_global_admin_removal": "true"},
+            _GLOBAL_ADMIN_MEMBER_REFUSAL,
+        ),
+    ],
+)
+def test_global_admin_member_error(
+    monkeypatch: pytest.MonkeyPatch,
+    target_role: str | None,
+    caller_role: str | None,
+    settings: dict[str, object],
+    expected: str | None,
+) -> None:
+    monkeypatch.setattr("litellm.proxy.proxy_server.general_settings", settings)
+
+    assert global_admin_member_error(target_role, caller_role) == expected

@@ -12,6 +12,7 @@ user row delete lands or none of them does.
 import asyncio
 import json
 from collections.abc import Awaitable, Iterable, Mapping, Sequence
+from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 from datetime import timedelta
 from types import MappingProxyType
@@ -46,6 +47,7 @@ from litellm.proxy.management_helpers.access_group_team_sync import (
     TEAM_ADVISORY_LOCK_SQL,
     USER_ROWS_LOCK_SQL,
 )
+from litellm.proxy.management_helpers.utils import GLOBAL_ADMIN_ROLES, global_admin_removal_allowed
 from litellm.proxy.spend_tracking.committed_spend import drop_committed_spend
 from litellm.proxy.utils import PrismaClient, ProxyLogging
 from litellm.redis.stores.spend_counters import user_counter
@@ -401,13 +403,20 @@ async def _caller_admin_org_ids(prisma_client: PrismaClient, user_api_key_dict: 
     return frozenset(m.organization_id for m in memberships if m.organization_id)
 
 
-def _scope_error(user_id: str, target_org_ids: frozenset[str], caller_admin_org_ids: frozenset[str]) -> str | None:
-    if target_org_ids and target_org_ids <= caller_admin_org_ids:
-        return None
-    return (
-        f"User {user_id} is not within your admin scope. "
-        "Only PROXY_ADMIN may delete users outside your administered organizations."
-    )
+def delete_scope_error(
+    user_id: str, target_role: str | None, target_org_ids: AbstractSet[str], caller_admin_org_ids: AbstractSet[str]
+) -> str | None:
+    if not target_org_ids or not target_org_ids <= caller_admin_org_ids:
+        return (
+            f"User {user_id} is not within your admin scope. "
+            "Only PROXY_ADMIN may delete users outside your administered organizations."
+        )
+    if target_role in GLOBAL_ADMIN_ROLES and not global_admin_removal_allowed():
+        return (
+            f"User {user_id} is a global admin. "
+            "Only PROXY_ADMIN may delete a global PROXY_ADMIN or PROXY_ADMIN_VIEW_ONLY user."
+        )
+    return None
 
 
 async def _delete_user_keys(
@@ -698,7 +707,7 @@ async def bulk_delete_users(
         org_ids: Final = frozenset(
             m.organization_id for m in target_memberships if m.user_id == user_id and m.organization_id
         )
-        return _scope_error(user_id, org_ids, caller_admin_org_ids)
+        return delete_scope_error(user_id, rows_by_id[user_id].user_role, org_ids, caller_admin_org_ids)
 
     precheck_errors: Final = MappingProxyType({uid: precheck_error(uid) for uid in unique_ids})
     candidates: Final = tuple(rows_by_id[uid] for uid in sorted(unique_ids) if precheck_errors[uid] is None)

@@ -68,6 +68,7 @@ from litellm.proxy.management_helpers.object_permission_utils import (
 from litellm.proxy.management_helpers.ptu_share_guard import raise_if_teams_hold_ptu_shares
 from litellm.proxy.management_helpers.utils import (
     get_new_internal_user_defaults,
+    global_admin_member_error,
     management_endpoint_wrapper,
 )
 from litellm.proxy.spend_tracking.committed_spend import drop_committed_spend
@@ -1702,20 +1703,38 @@ async def organization_member_delete(
 
         member_user_id: Final = await _member_delete_user_id(data, prisma_client)
 
-        await _remove_user_from_organization_teams(
+        membership_key: Final = {
+            "user_id_organization_id": {
+                "user_id": member_user_id,
+                "organization_id": data.organization_id,
+            }
+        }
+        target_user_row: Final = await _table(UserRepository(prisma_client, use_writer=True)).find_unique(
+            where={"user_id": member_user_id}
+        )
+        member_team_ids: Final = await _organization_member_team_ids(
             user_id=member_user_id,
             organization_id=data.organization_id,
-            user_api_key_dict=user_api_key_dict,
+            user_team_ids=frozenset(target_user_row.teams if target_user_row is not None else ()),
             prisma_client=prisma_client,
         )
+        if user_api_key_dict.user_role != LitellmUserRoles.PROXY_ADMIN.value:
+            existing_membership: Final = await _table(
+                OrganizationMembershipRepository(prisma_client, use_writer=True)
+            ).find_unique(where=membership_key)
+            if existing_membership is None and not member_team_ids:
+                return None
+            role_error: Final = global_admin_member_error(
+                getattr(target_user_row, "user_role", None), user_api_key_dict.user_role
+            )
+            if role_error:
+                raise HTTPException(status_code=403, detail={"error": role_error})
+
+        for team_id in member_team_ids:
+            await _remove_user_from_team_unless_already_gone(team_id, member_user_id, user_api_key_dict)
 
         member_to_delete: Final = await _table(OrganizationMembershipRepository(prisma_client)).delete(
-            where={
-                "user_id_organization_id": {
-                    "user_id": member_user_id,
-                    "organization_id": data.organization_id,
-                }
-            }
+            where=membership_key
         )
         return member_to_delete
 
@@ -1731,26 +1750,22 @@ async def _member_delete_user_id(data: OrganizationMemberDeleteRequest, prisma_c
     return (await find_member_if_email(data.user_email, prisma_client)).user_id
 
 
-async def _remove_user_from_organization_teams(
+async def _organization_member_team_ids(
     user_id: str,
     organization_id: str,
-    user_api_key_dict: UserAPIKeyAuth,
+    user_team_ids: frozenset[str],
     prisma_client: PrismaClient,
-) -> None:
+) -> tuple[str, ...]:
     """Membership in an organization's teams is granted through the organization, so leaving it takes the user off
     every one of its teams."""
     organization_teams: Final = await TeamRepository(prisma_client, use_writer=True).find_by_organization_id(
         organization_id
     )
-    user: Final = await _table(UserRepository(prisma_client, use_writer=True)).find_unique(where={"user_id": user_id})
-    user_team_ids: Final = frozenset(user.teams if user is not None else ())
-    member_team_ids: Final = tuple(
+    return tuple(
         team.team_id
         for team in organization_teams
         if team.team_id in user_team_ids or any(member.user_id == user_id for member in team.members_with_roles)
     )
-    for team_id in member_team_ids:
-        await _remove_user_from_team_unless_already_gone(team_id, user_id, user_api_key_dict)
 
 
 async def _remove_user_from_team_unless_already_gone(
