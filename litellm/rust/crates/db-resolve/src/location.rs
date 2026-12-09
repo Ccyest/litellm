@@ -52,7 +52,13 @@ impl Location {
             });
         }
         let query = Query::from_url(&url);
-        let named = HostParameter::read(&query, source)?;
+        let named = HostParameter::read(&query);
+        if let Some(HostParameter::List) = named {
+            return Err(Error::Invalid {
+                setting: format!("{source} ?{}", Key::Host),
+                expected: Expected::OneHost,
+            });
+        }
         let host = match url.host() {
             Some(Host::Domain(name)) => name.to_lowercase(),
             Some(Host::Ipv4(address)) => address.to_string(),
@@ -67,7 +73,7 @@ impl Location {
         let (host, socket) = match named {
             Some(HostParameter::Tcp(named)) => (named.to_owned(), None),
             Some(HostParameter::Socket(directory)) => (host, Some(PathBuf::from(directory))),
-            None => (host, None),
+            Some(HostParameter::List) | None => (host, None),
         };
         Ok(Self {
             source,
@@ -95,22 +101,21 @@ impl Location {
     }
 }
 
-enum HostParameter<'a> {
+/// libpq's `?host=`: a value starting with `/` is a Unix socket directory, any other value is a host on the
+/// url's port, and a comma separated list names several servers.
+pub(crate) enum HostParameter<'a> {
     Tcp(&'a str),
     Socket(&'a str),
+    List,
 }
 
 impl<'a> HostParameter<'a> {
-    fn read(query: &'a Query, source: &'static str) -> Result<Option<Self>, Error> {
-        match query.get(Key::Host) {
-            None => Ok(None),
-            Some(listed) if listed.contains(',') => Err(Error::Invalid {
-                setting: format!("{source} ?{}", Key::Host),
-                expected: Expected::OneHost,
-            }),
-            Some(directory) if directory.starts_with('/') => Ok(Some(Self::Socket(directory))),
-            Some(name) => Ok(Some(Self::Tcp(name))),
-        }
+    pub(crate) fn read(query: &'a Query) -> Option<Self> {
+        query.get(Key::Host).map(|value| match value {
+            listed if listed.contains(',') => Self::List,
+            directory if directory.starts_with('/') => Self::Socket(directory),
+            name => Self::Tcp(name),
+        })
     }
 }
 

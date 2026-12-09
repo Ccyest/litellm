@@ -9,7 +9,7 @@ use crate::{
     database_url::{DatabaseUrl, InvalidIpv6Url, UNRESERVED, server},
     probe,
     query::{Key, SslModeText},
-    tls::{Roots, Server, SettledTls, Settling, Tls, Verify},
+    tls::{Roots, SettledTls, Settling, Tls, Verify},
 };
 
 /// The TLS keys libpq reads, written from the `SettledTls` a url means so that a libpq client verifies what
@@ -92,12 +92,9 @@ pub fn connect_options(url: &str) -> Result<Unsettled, InvalidIpv6Url> {
         .filter_map(|(name, value)| Some((name.parse::<Key>().ok()?, value.to_owned())))
         .filter(|(key, _)| key.read_by_libpq() && (client_certificate || !key.spells_tls()))
         .collect();
-    let tls = (!client_certificate).then(|| {
-        let (host, port) = server(&parts.head);
-        UnsettledTls {
-            settling: Tls::read(&query).settling(Server::Tcp { host, port }),
-            written: query.get(Key::Sslmode).map(str::to_owned),
-        }
+    let tls = (!client_certificate).then(|| UnsettledTls {
+        settling: Tls::read(&query).settling(server(&parts.head, &query)),
+        written: query.get(Key::Sslmode).map(str::to_owned),
     });
     Ok(Unsettled {
         form: Form::Respelled { head, query: kept },
@@ -479,7 +476,21 @@ mod tests {
         "::1",
         6543
     )]
-    fn the_server_asked_is_the_urls(#[case] url: &str, #[case] host: &str, #[case] port: u16) {
+    #[case::the_host_a_host_parameter_names_on_the_urls_port(
+        "postgresql://u@db.invalid:6543/x?host=127.0.0.1&sslmode=prefer&sslaccept=strict",
+        "127.0.0.1",
+        6543
+    )]
+    #[case::the_urls_own_host_when_a_host_parameter_lists_several(
+        "postgresql://u@db.example.com/x?host=a.example.com,b.example.com&sslmode=prefer&sslaccept=strict",
+        "db.example.com",
+        5432
+    )]
+    fn the_server_asked_is_the_one_libpq_connects_to(
+        #[case] url: &str,
+        #[case] host: &str,
+        #[case] port: u16,
+    ) {
         let mut asked = None;
 
         libpq_url(url, |h, p| {
@@ -495,6 +506,9 @@ mod tests {
     #[case::required_tls("postgresql://writer/db?sslmode=require&sslaccept=strict")]
     #[case::disabled_tls("postgresql://writer/db?sslmode=disable&sslaccept=strict")]
     #[case::no_check("postgresql://writer/db?sslmode=prefer")]
+    #[case::a_socket_directory(
+        "postgresql://writer/db?host=/run/postgresql&sslmode=prefer&sslaccept=strict"
+    )]
     fn a_url_that_settles_tls_asks_the_server_nothing(#[case] url: &str) {
         libpq_url(url, |_, _| panic!("asked the server for {url}")).unwrap();
     }

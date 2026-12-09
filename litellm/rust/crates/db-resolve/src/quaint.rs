@@ -8,9 +8,9 @@ use std::fmt;
 use percent_encoding::{AsciiSet, utf8_percent_encode};
 
 use crate::{
-    database_url::{DatabaseUrl, UNRESERVED, server},
+    database_url::{DatabaseUrl, UNRESERVED, server, url_server},
     query::{Key, Query, SslModeText},
-    tls::{Roots, SslAccept, Tls, When},
+    tls::{Roots, Server, SslAccept, Tls, When},
 };
 
 const QUOTE_PLUS: &AsciiSet = &UNRESERVED.remove(b' ');
@@ -145,7 +145,10 @@ pub fn connect_options(url: &str) -> Option<Unpinned> {
     let url = DatabaseUrl::parse(url);
     let query = url.query.filter(spelled_for_libpq)?;
     let tls = QuaintTls::from(Tls::read(&query));
-    let (host, port) = server(&url.head);
+    let (host, port) = match server(&url.head, &query) {
+        Server::Tcp { host, port } => (host, port),
+        Server::Socket(_) => url_server(&url.head),
+    };
     let root_cert = tls
         .sslcert
         .clone()
@@ -323,6 +326,12 @@ mod tests {
         "/b.pem",
         "db.example.com",
         5432
+    )]
+    #[case::the_host_a_host_parameter_names(
+        "postgresql://u@db.invalid:6543/litellm?host=db.example.com&sslrootcert=/b.pem",
+        "/b.pem",
+        "db.example.com",
+        6543
     )]
     #[case::socket_without_a_host(
         "postgresql://u@/litellm?host=/run/postgresql&sslrootcert=/b.pem",

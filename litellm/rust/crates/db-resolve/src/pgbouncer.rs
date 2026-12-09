@@ -5,7 +5,7 @@ use crate::{
     database_url::{DatabaseUrl, InvalidIpv6Url, server},
     probe,
     query::Key,
-    tls::{Check, Roots, Server, SettledTls, Settling, Tls, Verify},
+    tls::{Check, Roots, SettledTls, Settling, Tls, Verify},
 };
 
 /// PgBouncer's `server_tls_sslmode`, with the CA file it reads under the verifying modes.
@@ -77,13 +77,10 @@ pub fn connect_options(url: &str) -> Result<Unsettled, InvalidIpv6Url> {
             sslmode: written(Key::Sslmode),
             sslrootcert: written(Key::Sslrootcert),
         },
-        None => {
-            let (host, port) = server(&parts.head);
-            Reading::Settling {
-                settling: Tls::read(&query).settling(Server::Tcp { host, port }),
-                written: written(Key::Sslmode),
-            }
-        }
+        None => Reading::Settling {
+            settling: Tls::read(&query).settling(server(&parts.head, &query)),
+            written: written(Key::Sslmode),
+        },
     };
     Ok(Unsettled(reading))
 }
@@ -241,6 +238,31 @@ mod tests {
         let url = format!("postgresql://u@db.example.com/litellm{query}");
 
         assert_eq!(options(&url, tls_offered), expected);
+    }
+
+    #[rstest]
+    #[case::the_urls_own_host("postgresql://u@db.example.com:6543/litellm?sslrootcert=/ca.pem", Some(("db.example.com", 6543)))]
+    #[case::the_host_a_host_parameter_names(
+        "postgresql://u@db.invalid:6543/litellm?host=127.0.0.1&sslrootcert=/ca.pem",
+        Some(("127.0.0.1", 6543))
+    )]
+    #[case::no_server_for_a_socket_directory(
+        "postgresql://u@db.invalid/litellm?host=/run/postgresql&sslrootcert=/ca.pem",
+        None
+    )]
+    fn the_server_asked_is_the_one_postgres_is_reached_at(
+        #[case] url: &str,
+        #[case] asked: Option<(&str, u16)>,
+    ) {
+        let Reading::Settling { settling, .. } = connect_options(url).unwrap().0 else {
+            panic!("{url} is read as written");
+        };
+        let server = match settling {
+            Settling::Ask { host, port, .. } => Some((host, port)),
+            Settling::Settled(_) => None,
+        };
+
+        assert_eq!(server, asked.map(|(host, port)| (host.to_owned(), port)));
     }
 
     #[rstest]

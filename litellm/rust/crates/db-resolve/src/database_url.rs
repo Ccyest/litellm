@@ -1,12 +1,16 @@
 //! A database url split the way Python's `urlsplit` splits it, so a rewrite for another format changes the
 //! query and leaves the rest as written.
 
-use std::net::Ipv6Addr;
+use std::{net::Ipv6Addr, path::PathBuf};
 
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC};
 use url::{Host, Url};
 
-use crate::{location::DEFAULT_PORT, query::Query};
+use crate::{
+    location::{DEFAULT_PORT, HostParameter},
+    query::Query,
+    tls::Server,
+};
 
 /// The characters Python's `urllib.parse.quote(text, safe="")` leaves as they are.
 pub(crate) const UNRESERVED: AsciiSet = NON_ALPHANUMERIC
@@ -111,8 +115,23 @@ fn is_scheme(text: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
 }
 
-/// The host and port a url's `head` connects to, for a caller that asks the server before connecting.
-pub(crate) fn server(head: &str) -> (String, u16) {
+/// The server a client reaches the url at, for a caller that asks it before connecting: libpq's `?host=`
+/// when it names one socket directory or one host, which takes the url's port, and otherwise the url's own
+/// host. A list of hosts falls back to the url's, since the native pool refuses one by name.
+pub(crate) fn server(head: &str, query: &Query) -> Server {
+    let (host, port) = url_server(head);
+    match HostParameter::read(query) {
+        Some(HostParameter::Socket(directory)) => Server::Socket(PathBuf::from(directory)),
+        Some(HostParameter::Tcp(named)) => Server::Tcp {
+            host: named.to_owned(),
+            port,
+        },
+        Some(HostParameter::List) | None => Server::Tcp { host, port },
+    }
+}
+
+/// The host and port the url's `head` names.
+pub(crate) fn url_server(head: &str) -> (String, u16) {
     let parsed = Url::parse(head).ok();
     let host = parsed.as_ref().and_then(Url::host).map(|host| match host {
         Host::Ipv6(address) => address.to_string(),

@@ -91,7 +91,7 @@ PGBOUNCER_TOKEN_RETRY_SECONDS: Final = 30.0
 PRISMA_TLS_PARAM_KEYS: Final[frozenset[str]] = frozenset(
     {"sslmode", "sslcert", "sslaccept", "sslidentity", "sslpassword", "channel_binding", "gssencmode"}
 )
-POOLED_URL_DROPPED_KEYS: Final[frozenset[str]] = PRISMA_TLS_PARAM_KEYS | frozenset(("options", "pgbouncer"))
+POOLED_URL_DROPPED_KEYS: Final[frozenset[str]] = PRISMA_TLS_PARAM_KEYS | frozenset(("options", "pgbouncer", "host"))
 CHANNEL_BINDING_MODES: Final[frozenset[str]] = frozenset({"disable", "prefer", "require"})
 
 
@@ -239,7 +239,8 @@ def plan_pgbouncer(
     dbname: Final = urllib.parse.unquote(parsed.path.lstrip("/"))
     username: Final = urllib.parse.unquote(parsed.username or "")
     password: Final = None if parsed.password is None else urllib.parse.unquote(parsed.password)
-    if not parsed.hostname or not username or not dbname:
+    upstream_host: Final = params.get("host") or parsed.hostname
+    if not upstream_host or not username or not dbname:
         return PgBouncerError("DATABASE_URL must carry a host, user and database name for the in-container PgBouncer")
     if username == PGBOUNCER_POOL_USER:
         return PgBouncerError(
@@ -261,7 +262,7 @@ def plan_pgbouncer(
         return connect_query
     upstream: Final = " ".join(
         (
-            f"host={_single_quoted(parsed.hostname)}",
+            f"host={_single_quoted(upstream_host)}",
             f"port={parsed.port or 5432}",
             f"dbname={_single_quoted(dbname)}",
             f"user={_single_quoted(username)}",
