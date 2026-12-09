@@ -47,6 +47,7 @@ from litellm.proxy.auth.auth_utils import (
     enforce_batch_limits_are_admin_only,
     enforce_budget_throttle_metadata_is_admin_only,
     enforce_vector_store_index_grants_are_admin_only,
+    key_config_admin_only_denial,
 )
 from litellm.proxy.auth.password_policy import (
     validate_password_not_breached,
@@ -568,6 +569,15 @@ def enforce_user_semantic_cache_admin(caller: UserAPIKeyAuth, requested: object,
     validate_semantic_cache_metadata(requested, stored)
 
 
+def _raise_if_key_config_denied(
+    requested_config: object,
+    user_api_key_dict: UserAPIKeyAuth,
+) -> None:
+    denial: Final = key_config_admin_only_denial(requested_config, None, user_api_key_dict)
+    if denial is not None:
+        raise HTTPException(status_code=403, detail={"error": denial})
+
+
 @router.post(
     "/user/new",
     tags=["Internal User management"],
@@ -683,6 +693,7 @@ async def new_user(
 
         if data.auto_create_key and isinstance(user_api_key_dict, UserAPIKeyAuth):
             enforce_batch_limits_are_admin_only(data, None, user_api_key_dict, "key")
+            _raise_if_key_config_denied(data.config, user_api_key_dict)
             enforce_budget_throttle_metadata_is_admin_only(data, None, user_api_key_dict)
             enforce_vector_store_index_grants_are_admin_only(data, None, None, user_api_key_dict, "key")
             raise_on_logging_credential_change(data.metadata, None, user_api_key_dict)

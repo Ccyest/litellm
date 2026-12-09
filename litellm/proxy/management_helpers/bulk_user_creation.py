@@ -32,6 +32,7 @@ from litellm.proxy.auth.auth_checks import invalidate_team_member_spend_state
 from litellm.proxy.auth.auth_utils import (
     enforce_batch_limits_are_admin_only,
     enforce_vector_store_index_grants_are_admin_only,
+    key_config_admin_only_denial,
 )
 from litellm.proxy.auth.litellm_license import LicenseCheck
 from litellm.proxy.common_utils.callback_config_validation import credential_reference_rejection
@@ -230,14 +231,14 @@ def _row_error(item: BulkNewUserItem, user_api_key_dict: UserAPIKeyAuth) -> str 
             enforce_vector_store_index_grants_are_admin_only(item, None, None, user_api_key_dict, "key")
     except Exception as exc:  # noqa: BLE001  # any validation failure is reported on this row only
         return _error_message(exc)
-    rejection: Final = (
-        credential_reference_rejection(
-            item.metadata, None, is_proxy_admin=user_api_key_dict.user_role == LitellmUserRoles.PROXY_ADMIN
-        )
-        if item.auto_create_key
-        else None
+    if not item.auto_create_key:
+        return None
+    rejection: Final = credential_reference_rejection(
+        item.metadata, None, is_proxy_admin=user_api_key_dict.user_role == LitellmUserRoles.PROXY_ADMIN
     )
-    return None if rejection is None else rejection.message
+    return key_config_admin_only_denial(item.config, None, user_api_key_dict) or (
+        None if rejection is None else rejection.message
+    )
 
 
 def _normalized_email(email: str | None) -> str | None:

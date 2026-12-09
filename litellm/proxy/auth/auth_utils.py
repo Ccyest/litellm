@@ -2053,6 +2053,35 @@ def enforce_batch_limits_are_admin_only(
     )
 
 
+_OPTIONAL_BOOL_ADAPTER: Final[TypeAdapter[bool | None]] = TypeAdapter(bool | None)
+
+
+def _allow_non_admin_key_config() -> bool:
+    from litellm.proxy.proxy_server import general_settings_view
+
+    try:
+        return _OPTIONAL_BOOL_ADAPTER.validate_python(general_settings_view().get("allow_non_admin_key_config")) is True
+    except ValidationError:
+        return False
+
+
+def key_config_admin_only_denial(
+    requested_config: object,
+    existing_config: object,
+    user_api_key_dict: UserAPIKeyAuth,
+) -> str | None:
+    if user_api_key_dict.user_role == LitellmUserRoles.PROXY_ADMIN.value:
+        return None
+    if _allow_non_admin_key_config():
+        return None
+    if not (requested_config or {}) or requested_config == (existing_config or {}):
+        return None
+    return (
+        "Only proxy admins can set config on a key. "
+        "A key with a config is exempt from its model list, so the holder cannot set it."
+    )
+
+
 class BudgetThrottleRequest(BatchLimitRequest, Protocol):
     @property
     def throttle_on_budget_exceeded(self) -> bool | None: ...

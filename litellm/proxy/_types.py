@@ -3024,6 +3024,10 @@ class ConfigGeneralSettings(LiteLLMPydanticObjectBase):
         None,
         description="When set to True, rejects requests that contain client-side 'metadata.tags' to prevent users from influencing budgets by sending different tags. Tags can only be inherited from the API key metadata.",
     )
+    allow_non_admin_key_config: bool = Field(
+        default=False,
+        description="When True, allows non-proxy-admin callers to set or change the config dictionary on virtual keys.",
+    )
     vector_store_deny_by_default: bool = Field(
         default=False,
         description="When True, a vector store must be explicitly listed in object_permission.vector_stores: a virtual key needs its own grant plus its team's, a keyless team member needs the team's, and a user with neither needs their own. A missing permission record, an empty list, or an unresolved team grants nothing. Dashboard session keys are not yet covered",

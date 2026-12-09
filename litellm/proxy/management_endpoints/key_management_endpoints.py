@@ -91,6 +91,7 @@ from litellm.proxy.auth.auth_utils import (
     enforce_budget_throttle_is_admin_only,
     enforce_output_token_estimates_are_admin_only,
     enforce_vector_store_index_grants_are_admin_only,
+    key_config_admin_only_denial,
 )
 from litellm.proxy.auth.customer_hierarchy_auth import validate_required_customer_headers_metadata
 from litellm.proxy.auth.master_key_boot_check import SALT_KEY_ENV_VAR
@@ -1318,6 +1319,15 @@ def _resends_stored_routes(
     )
 
 
+def _resends_stored_config(
+    data: UpdateKeyRequest | RegenerateKeyRequest,
+    existing_key_row: LiteLLM_VerificationToken,
+) -> bool:
+    return (
+        "config" in data.model_fields_set and bool(data.config) and data.config == (existing_key_row.config or {})  # pyright: ignore[reportUnknownMemberType]  # LiteLLM_VerificationToken.config is a bare dict
+    )
+
+
 def _enforce_allowed_routes_update_permission(
     data: UpdateKeyRequest,
     existing_key_row: LiteLLM_VerificationToken,
@@ -1707,6 +1717,16 @@ def customer_key_actor(value: object) -> UserAPIKeyAuth | None:
     return value if isinstance(value, UserAPIKeyAuth) else None
 
 
+def _raise_if_key_config_denied(
+    requested_config: object,
+    existing_config: object,
+    user_api_key_dict: UserAPIKeyAuth,
+) -> None:
+    denial: Final = key_config_admin_only_denial(requested_config, existing_config, user_api_key_dict)
+    if denial is not None:
+        raise HTTPException(status_code=403, detail={"error": denial})
+
+
 async def _common_key_generation_helper(
     data: GenerateKeyRequest,
     user_api_key_dict: UserAPIKeyAuth,
@@ -1781,6 +1801,7 @@ async def _common_key_generation_helper(
         user_api_key_dict=user_api_key_dict,
         entity="key",
     )
+    _raise_if_key_config_denied(data.config, None, user_api_key_dict)
     enforce_vector_store_index_grants_are_admin_only(
         data=data,
         top_level_grants=data.allowed_vector_store_indexes,
@@ -3552,6 +3573,8 @@ async def prepare_key_update_data(
     data_json.pop("grace_period", None)  # Request-only param, not a DB column
     if _resends_stored_routes(data, existing_key_row):
         data_json.pop("allowed_routes", None)
+    if "config" in data_json and _resends_stored_config(data, existing_key_row):
+        del data_json["config"]
     if (
         data.metadata is not None
         and data.metadata.get("service_account_id") is not None
@@ -4308,6 +4331,7 @@ async def _validate_update_key_data(
         user_api_key_dict=user_api_key_dict,
         entity="key",
     )
+    _raise_if_key_config_denied(data.config, existing_key_row.config, user_api_key_dict)  # pyright: ignore[reportUnknownArgumentType, reportUnknownMemberType]  # LiteLLM_VerificationToken.config is a bare dict
     enforce_vector_store_index_grants_are_admin_only(
         data=data,
         top_level_grants=data.allowed_vector_store_indexes,
@@ -7077,6 +7101,7 @@ async def _execute_virtual_key_regeneration(
             user_api_key_dict=user_api_key_dict,
             entity="key",
         )
+        _raise_if_key_config_denied(data.config, key_in_db.config, user_api_key_dict)  # pyright: ignore[reportUnknownArgumentType, reportUnknownMemberType]  # LiteLLM_VerificationToken.config is a bare dict
         enforce_vector_store_index_grants_are_admin_only(
             data=data,
             top_level_grants=data.allowed_vector_store_indexes,
