@@ -5728,10 +5728,18 @@ def _get_field_default(field_info: _FieldWithDefault) -> JsonValue:
     return cast(JsonValue, field_info.default)  # cast-ok: Pydantic field defaults are JSON values at runtime
 
 
+def _pass_through_paths(endpoints: object) -> frozenset[object]:
+    return frozenset(
+        endpoint.get("path")
+        for endpoint in (endpoints if isinstance(endpoints, list) else ())
+        if isinstance(endpoint, dict)
+    )
+
+
 def _pass_through_endpoints_beside_db(db_endpoints: object, config_endpoints: object) -> list[SettingsJsonValue]:
+    db_paths: Final = _pass_through_paths(db_endpoints)
     stored: Final = db_endpoints if isinstance(db_endpoints, list) else ()
     declared: Final = config_endpoints if isinstance(config_endpoints, list) else ()
-    db_paths: Final = frozenset(endpoint.get("path") for endpoint in stored if isinstance(endpoint, dict))
     beside_db: Final = (
         endpoint for endpoint in declared if not isinstance(endpoint, dict) or endpoint.get("path") not in db_paths
     )
@@ -7235,6 +7243,13 @@ class ProxyConfig:
                     verbose_proxy_logger.warning(
                         "litellm_settings.model_fallbacks has no effect on the proxy, set router_settings.fallbacks instead"
                     )
+                elif key == "pass_through_stored_targets_load_adapters":
+                    if self.litellm_settings.source(key) == "db":
+                        verbose_proxy_logger.warning(
+                            "Ignoring DB-stored litellm_settings.pass_through_stored_targets_load_adapters; set it in config.yaml to opt in."
+                        )
+                    else:
+                        litellm.pass_through_stored_targets_load_adapters = value is True
                 else:
                     verbose_proxy_logger.debug(
                         "%s setting litellm.%s=%s%s",
@@ -7472,9 +7487,18 @@ class ProxyConfig:
             ## pass through endpoints
             if general_settings.get("pass_through_endpoints", None) is not None:
                 config_passthrough_endpoints = general_settings["pass_through_endpoints"]
+                raw_stored_endpoints: Final = self.settings.db_value("pass_through_endpoints")
+                resolved_stored_endpoints: Final = self._resolved_config_value(
+                    key="pass_through_endpoints",
+                    value=raw_stored_endpoints,
+                    depth=0,
+                    max_depth=DEFAULT_MAX_RECURSE_DEPTH,
+                )
                 await initialize_pass_through_endpoints(
                     pass_through_endpoints=general_settings["pass_through_endpoints"],
                     config_file_path=config_file_path,
+                    stored_paths=_pass_through_paths(raw_stored_endpoints)
+                    | _pass_through_paths(resolved_stored_endpoints),
                 )
 
             ## ADMIN UI ACCESS ##

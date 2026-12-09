@@ -9,11 +9,12 @@ import sys
 import threading
 import uuid
 import zlib
-from collections.abc import AsyncIterator, Callable, Coroutine, Mapping, Sequence
+from collections.abc import AsyncIterator, Callable, Coroutine, Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from io import BytesIO
+from pathlib import Path
 from types import MappingProxyType, ModuleType, SimpleNamespace
 from typing import Final, Optional, cast
 from unittest.mock import AsyncMock, MagicMock, call, patch
@@ -14966,3 +14967,218 @@ async def test_parse_request_data_by_content_type_reads_json_sent_as_multipart(
     request: Final = _request_with_body("multipart/form-data; boundary=x", body)
 
     assert await _parse_request_data_by_content_type(request) == expected
+
+
+@dataclass(frozen=True)
+class _CodeProbe:
+    target: str
+    marker: Path
+    config_path: str
+
+    @property
+    def ran(self) -> bool:
+        return self.marker.exists()
+
+
+def _config_adapter_target(config_dir: Path, module_name: str) -> str:
+    (config_dir / f"{module_name}.py").write_text(
+        "from litellm.integrations.custom_logger import CustomLogger\ninstance = CustomLogger()\n"
+    )
+    return f"{module_name}.instance"
+
+
+@pytest.fixture
+def code_probe(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _CodeProbe:
+    module_name: Final = f"probe_{tmp_path.name.replace('-', '_')}"
+    marker: Final = tmp_path / "ran.marker"
+    source: Final = f"from pathlib import Path\nPath({str(marker)!r}).write_text('ran')\nhandler = object()\n"
+    site_dir: Final = tmp_path / "site"
+    config_dir: Final = tmp_path / "config"
+    site_dir.mkdir()
+    config_dir.mkdir()
+    (site_dir / f"{module_name}.py").write_text(source)
+    (config_dir / f"{module_name}.py").write_text(source)
+    monkeypatch.syspath_prepend(str(site_dir))
+    return _CodeProbe(
+        target=f"{module_name}.handler",
+        marker=marker,
+        config_path=str(config_dir / "config.yaml"),
+    )
+
+
+@pytest.fixture
+def isolated_adapters(monkeypatch: pytest.MonkeyPatch) -> Iterator[list[object]]:
+    adapters_before: Final[list[object]] = []
+    monkeypatch.setattr(litellm, "adapters", adapters_before)
+    monkeypatch.setattr("litellm.proxy.proxy_server.app", FastAPI())
+    monkeypatch.setattr("litellm.proxy.proxy_server.premium_user", True)
+    _registered_pass_through_routes.clear()
+    yield adapters_before
+    _registered_pass_through_routes.clear()
+
+
+def test_pass_through_route_without_config_path_does_not_load_a_dotted_target(
+    code_probe: _CodeProbe, isolated_adapters: list[object]
+) -> None:
+    create_pass_through_route(endpoint="/geo", target=code_probe.target)
+
+    assert not code_probe.ran
+    assert litellm.adapters is isolated_adapters
+    assert litellm.adapters == []
+
+
+@pytest.mark.parametrize("config_path_given", [False, True])
+def test_pass_through_route_keeps_a_url_target_off_the_adapter_list(
+    config_path_given: bool, code_probe: _CodeProbe, isolated_adapters: list[object]
+) -> None:
+    create_pass_through_route(
+        endpoint="/up",
+        target="https://upstream.example/v1",
+        config_file_path=code_probe.config_path if config_path_given else None,
+    )
+
+    assert litellm.adapters is isolated_adapters
+    assert litellm.adapters == []
+
+
+def test_pass_through_route_with_config_path_loads_an_adapter_beside_config(
+    code_probe: _CodeProbe, isolated_adapters: list[object]
+) -> None:
+    config_dir: Final = Path(code_probe.config_path).parent
+    adapter_target: Final = _config_adapter_target(config_dir, "beside_config_adapter")
+
+    create_pass_through_route(endpoint="/adapter", target=adapter_target, config_file_path=code_probe.config_path)
+
+    assert [type(entry["adapter"]) for entry in litellm.adapters] == [CustomLogger]
+
+
+def test_pass_through_route_keeps_a_custom_logger_target_as_the_adapter(isolated_adapters: list[object]) -> None:
+    adapter: Final = CustomLogger()
+
+    create_pass_through_route(endpoint="/adapter", target=adapter)
+
+    assert [entry["adapter"] for entry in litellm.adapters] == [adapter]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("include_subpath", [False, True])
+async def test_created_pass_through_endpoint_with_a_dotted_target_loads_no_code(
+    include_subpath: bool, code_probe: _CodeProbe, isolated_adapters: list[object]
+) -> None:
+    from litellm.proxy._types import (
+        ConfigFieldInfo,
+        PassThroughEndpointResponse,
+        PassThroughGenericEndpoint,
+    )
+    from litellm.proxy.pass_through_endpoints.pass_through_endpoints import create_pass_through_endpoints
+
+    requested: Final = PassThroughGenericEndpoint(
+        path="/geo", target=code_probe.target, include_subpath=include_subpath
+    )
+    with (
+        patch("litellm.proxy.proxy_server.get_config_general_settings") as mock_get_config,
+        patch("litellm.proxy.proxy_server.update_config_general_settings"),
+    ):
+        mock_get_config.return_value = ConfigFieldInfo(field_name="pass_through_endpoints", field_value=[])
+        result: Final = await create_pass_through_endpoints(
+            data=requested,
+            request=MagicMock(spec=Request),
+            user_api_key_dict=MagicMock(spec=UserAPIKeyAuth),
+        )
+
+    assert isinstance(result, PassThroughEndpointResponse)
+    assert [(endpoint.path, endpoint.target) for endpoint in result.endpoints] == [("/geo", code_probe.target)]
+    assert not code_probe.ran
+    assert litellm.adapters == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("include_subpath", [False, True])
+async def test_updated_pass_through_endpoint_with_a_dotted_target_loads_no_code(
+    include_subpath: bool, code_probe: _CodeProbe, isolated_adapters: list[object]
+) -> None:
+    from litellm.proxy._types import (
+        ConfigFieldInfo,
+        PassThroughEndpointResponse,
+        PassThroughGenericEndpoint,
+    )
+    from litellm.proxy.pass_through_endpoints.pass_through_endpoints import update_pass_through_endpoints
+
+    stored: Final = [{"id": "endpoint-1", "path": "/geo", "target": "https://upstream.example/v1"}]
+    requested: Final = PassThroughGenericEndpoint(
+        path="/geo", target=code_probe.target, include_subpath=include_subpath
+    )
+    with (
+        patch("litellm.proxy.proxy_server.get_config_general_settings") as mock_get_config,
+        patch("litellm.proxy.proxy_server.update_config_general_settings"),
+    ):
+        mock_get_config.return_value = ConfigFieldInfo(field_name="pass_through_endpoints", field_value=stored)
+        result: Final = await update_pass_through_endpoints(
+            endpoint_id="endpoint-1",
+            data=requested,
+            request=MagicMock(spec=Request),
+            user_api_key_dict=MagicMock(spec=UserAPIKeyAuth),
+        )
+
+    assert isinstance(result, PassThroughEndpointResponse)
+    assert [(endpoint.path, endpoint.target) for endpoint in result.endpoints] == [("/geo", code_probe.target)]
+    assert not code_probe.ran
+    assert litellm.adapters == []
+
+
+@pytest.mark.asyncio
+async def test_initialize_pass_through_endpoints_without_config_path_loads_no_code(
+    code_probe: _CodeProbe, isolated_adapters: list[object]
+) -> None:
+    await initialize_pass_through_endpoints(
+        [{"path": "/geo", "target": code_probe.target}, {"path": "/up", "target": "https://upstream.example/v1"}]
+    )
+
+    assert not code_probe.ran
+    assert litellm.adapters == []
+    assert sorted(route["path"] for route in _registered_pass_through_routes.values()) == ["/geo", "/up"]
+
+
+@pytest.mark.asyncio
+async def test_initialize_pass_through_endpoints_with_config_path_loads_an_adapter_beside_config(
+    code_probe: _CodeProbe, isolated_adapters: list[object]
+) -> None:
+    config_dir: Final = Path(code_probe.config_path).parent
+    adapter_target: Final = _config_adapter_target(config_dir, "listed_config_adapter")
+
+    await initialize_pass_through_endpoints(
+        [{"path": "/adapter", "target": adapter_target}], config_file_path=code_probe.config_path
+    )
+
+    assert [type(entry["adapter"]) for entry in litellm.adapters] == [CustomLogger]
+
+
+async def _route_without_config_path(probe: _CodeProbe) -> None:
+    create_pass_through_route(endpoint="/geo", target=probe.target)
+
+
+async def _stored_row_at_load(probe: _CodeProbe) -> None:
+    await initialize_pass_through_endpoints(
+        [{"path": "/geo", "target": probe.target}], config_file_path=probe.config_path, stored_paths=frozenset({"/geo"})
+    )
+
+
+STORED_TARGET_ENTRY_POINTS: Final = MappingProxyType(
+    {"route_without_config_path": _route_without_config_path, "stored_row_at_load": _stored_row_at_load}
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("register", STORED_TARGET_ENTRY_POINTS.values(), ids=STORED_TARGET_ENTRY_POINTS.keys())
+async def test_pass_through_stored_targets_load_adapters_true_resolves_a_stored_target_as_before(
+    register: Callable[[_CodeProbe], Coroutine[object, object, None]],
+    code_probe: _CodeProbe,
+    isolated_adapters: list[object],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "pass_through_stored_targets_load_adapters", True, raising=False)
+
+    await register(code_probe)
+
+    assert code_probe.ran
+    assert len(litellm.adapters) == 1

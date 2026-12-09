@@ -2796,6 +2796,18 @@ async def _parse_request_data_by_content_type(
     return query_params_data, custom_body_data, file_data, stream
 
 
+def _stored_targets_are_urls() -> bool:
+    return litellm.pass_through_stored_targets_load_adapters is not True
+
+
+def _config_adapter(target: str, config_file_path: str | None) -> object:
+    from litellm.proxy.types_utils.utils import get_instance_fn
+
+    if config_file_path is None and _stored_targets_are_urls():
+        raise ValueError("A pass-through target names an adapter only when it comes from config.yaml")
+    return get_instance_fn(value=target, config_file_path=config_file_path)
+
+
 def create_pass_through_route(
     endpoint: object,
     target: str,
@@ -2819,13 +2831,9 @@ def create_pass_through_route(
 ):
     # check if target is an adapter.py or a url
     from litellm._uuid import uuid
-    from litellm.proxy.types_utils.utils import get_instance_fn
 
     try:
-        if isinstance(target, CustomLogger):
-            adapter = target
-        else:
-            adapter = get_instance_fn(value=target, config_file_path=config_file_path)
+        adapter = target if isinstance(target, CustomLogger) else _config_adapter(target, config_file_path)
         adapter_id: Final = str(uuid.uuid4())
         litellm.adapters = [{"id": adapter_id, "adapter": adapter}]
 
@@ -4847,6 +4855,7 @@ async def _register_pass_through_endpoint(
     premium_user: bool,
     visited_endpoints: set[str],
     config_file_path: str | None = None,
+    stored_paths: frozenset[object] = frozenset(),
 ) -> None:
     endpoint_data: dict[str, Any]
     if isinstance(endpoint, PassThroughGenericEndpoint):
@@ -4862,6 +4871,8 @@ async def _register_pass_through_endpoint(
     path: Final[str | None] = endpoint_data.get("path")
     if path is None:
         raise ValueError("Path is required for pass-through endpoint")
+
+    adapter_config_path: Final = None if path in stored_paths and _stored_targets_are_urls() else config_file_path
 
     custom_headers: Final = await set_env_variables_in_header(custom_headers=endpoint_data.get("headers"))
     forward_headers: Final = endpoint_data.get("forward_headers")
@@ -4904,7 +4915,7 @@ async def _register_pass_through_endpoint(
         guardrails=guardrails,
         methods=methods,
         default_query_params=default_query_params,
-        config_file_path=config_file_path,
+        config_file_path=adapter_config_path,
         auth=auth_enforced,
         timeout=timeout,
     )
@@ -4932,7 +4943,7 @@ async def _register_pass_through_endpoint(
             guardrails=guardrails,
             methods=methods,
             default_query_params=default_query_params,
-            config_file_path=config_file_path,
+            config_file_path=adapter_config_path,
             auth=auth_enforced,
             timeout=timeout,
         )
@@ -4944,6 +4955,7 @@ async def _register_pass_through_endpoint(
 async def initialize_pass_through_endpoints(
     pass_through_endpoints: list[dict] | list[PassThroughGenericEndpoint],
     config_file_path: str | None = None,
+    stored_paths: frozenset[object] = frozenset(),
 ):
     """
     1. Create a global list of pass-through endpoints (db + config)
@@ -4960,6 +4972,8 @@ async def initialize_pass_through_endpoints(
             ``s3://``/``gcs://`` ``custom_handler`` in their config still
             loads. Callers from the DB-overlay / runtime API path must leave
             this ``None`` so the runtime gate in ``get_instance_fn`` fires.
+        stored_paths: Paths of endpoints that came from the database. They are
+            registered as if no ``config_file_path`` was given.
 
     Returns:
         None
@@ -4998,6 +5012,7 @@ async def initialize_pass_through_endpoints(
             premium_user=premium_user,
             visited_endpoints=visited_endpoints,
             config_file_path=config_file_path,
+            stored_paths=stored_paths,
         )
 
     # Drop stale registry entries by their exact route key. registered_pass_through_endpoints
