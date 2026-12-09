@@ -21,7 +21,7 @@ Configuration in proxy config YAML:
 """
 
 from collections.abc import Mapping
-from typing import TYPE_CHECKING, Final, Literal, Optional
+from typing import TYPE_CHECKING, ClassVar, Final, Literal, Optional
 
 from fastapi import HTTPException
 from pydantic import TypeAdapter
@@ -45,6 +45,13 @@ if TYPE_CHECKING:
 
 GUARDRAIL_NAME: Final = "tool_policy"
 _REQUEST_DATA: Final = TypeAdapter(object)
+_MCP_CALL_NAMES_KEY: Final = "mcp_tool_call_names"
+_STAMPED_NAMES: Final = TypeAdapter(tuple[str, ...])
+_MCP_CALL_MODES: Final = (
+    GuardrailEventHooks.pre_call,
+    GuardrailEventHooks.during_call,
+    GuardrailEventHooks.post_call,
+)
 
 
 class _CustomGuardrailOptions(TypedDict, total=False, extra_items=object):
@@ -92,6 +99,11 @@ def _get_request_object_permission_ids(
     return None, None
 
 
+def _stamped_mcp_call_names(data: Mapping[str, object]) -> tuple[str, ...]:
+    names: Final = data.get(_MCP_CALL_NAMES_KEY)
+    return _STAMPED_NAMES.validate_python(names) if isinstance(names, tuple) else ()
+
+
 def _get_request_route_from_data(request_data: dict) -> str | None:
     """Get request route from request_data (metadata or top-level)."""
     route: Final = request_data.get("user_api_key_request_route")
@@ -130,7 +142,9 @@ class ToolPolicyGuardrail(CustomGuardrail):
     ToolPolicyRegistry (synced from DB).
     """
 
-    def __init__(self, **kwargs: Unpack[_CustomGuardrailOptions]) -> None:
+    reads_request_text: ClassVar[bool] = False
+
+    def __init__(self, *, apply_to_mcp_calls: bool = True, **kwargs: Unpack[_CustomGuardrailOptions]) -> None:
         if "supported_event_hooks" not in kwargs:
             kwargs["supported_event_hooks"] = [
                 GuardrailEventHooks.pre_call,
@@ -138,6 +152,19 @@ class ToolPolicyGuardrail(CustomGuardrail):
                 GuardrailEventHooks.during_call,
             ]
         super().__init__(**kwargs)
+        self.apply_to_mcp_calls: Final = apply_to_mcp_calls
+
+    def should_run_guardrail(self, data: Mapping[str, object], event_type: GuardrailEventHooks) -> bool:
+        stamped_mcp_call: Final = (
+            self.apply_to_mcp_calls
+            and event_type is GuardrailEventHooks.pre_mcp_call
+            and bool(_stamped_mcp_call_names(data))
+        )
+        modes: Final = (event_type, *_MCP_CALL_MODES) if stamped_mcp_call else (event_type,)
+        for mode in modes:
+            if super().should_run_guardrail(data, mode):  # pyright: ignore[reportUnknownMemberType]  # base should_run_guardrail's data param is unannotated
+                return True
+        return False
 
     @log_guardrail_information
     async def apply_guardrail(
@@ -151,17 +178,24 @@ class ToolPolicyGuardrail(CustomGuardrail):
         Enforce input_policy and output_policy trust chain on request tools / response tool_calls.
         """
         if input_type == "request":
-            tools: Final = inputs.get("tools") or []
-            function_tool_names: Final = [name for name in map(_function_tool_name, tools) if name]
-            route: Final = _get_request_route_from_data(request_data)
-            request: Final = _REQUEST_DATA.validate_python(request_data)
-            tool_names = list(
-                dict.fromkeys(
-                    (
-                        *function_tool_names,
-                        *(extract_request_tool_names(route, request_data) if route else ()),
-                        *replayed_tool_search_tool_names(request),
-                        *nested_tool_member_names(request),
+            stamped_names: Final = _stamped_mcp_call_names(request_data)  # pyright: ignore[reportUnknownArgumentType]  # request_data is the hook's untyped data dict
+            # An MCP call is matched on its server-qualified names only, so a bare chat-tool row
+            # does not match same-named tools on every server.
+            tool_names = (
+                list(stamped_names)
+                if stamped_names
+                else list(
+                    dict.fromkeys(
+                        (
+                            *(name for name in map(_function_tool_name, inputs.get("tools") or []) if name),
+                            *(
+                                extract_request_tool_names(route, request_data)
+                                if (route := _get_request_route_from_data(request_data))
+                                else ()
+                            ),
+                            *replayed_tool_search_tool_names(request := _REQUEST_DATA.validate_python(request_data)),
+                            *nested_tool_member_names(request),
+                        )
                     )
                 )
             )

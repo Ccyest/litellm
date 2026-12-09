@@ -11,12 +11,12 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from fastapi import HTTPException
 
-
 from litellm.proxy.db import tool_registry_writer
 from litellm.proxy.guardrails.guardrail_hooks.tool_policy.tool_policy_guardrail import (
     ToolPolicyGuardrail,
 )
 from litellm.types.guardrails import GuardrailEventHooks
+from litellm.types.utils import GenericGuardrailAPIInputs
 
 
 @pytest.fixture
@@ -351,3 +351,91 @@ async def test_blocked_tool_defined_at_the_top_level_and_in_an_item_is_named_onc
             input_type="request",
         )
     assert exc_info.value.detail["blocked_tools"] == ["drop_database"]
+
+
+_MCP_CALL_NAMES: Final = ("alias-a-tool-a", "server-a-tool-a", "server-a/tool-a")
+_STAMPED_MCP_CALL: Final = {"mcp_tool_name": "tool-a", "mcp_tool_call_names": _MCP_CALL_NAMES}
+
+
+def _tool_a_inputs() -> GenericGuardrailAPIInputs:
+    return GenericGuardrailAPIInputs(tools=[{"type": "function", "function": {"name": "tool-a", "description": ""}}])
+
+
+def _registry_with_policies(monkeypatch: pytest.MonkeyPatch, policies: Mapping[str, str]) -> None:
+    registry: Final = tool_registry_writer.ToolPolicyRegistry()
+    registry._tool_input_policies = policies
+    registry._initialized = True
+    monkeypatch.setattr(tool_registry_writer, "_tool_policy_registry", registry)
+
+
+@pytest.mark.parametrize(
+    ("mode", "default_on", "apply_to_mcp_calls", "data", "event_type", "runs"),
+    [
+        ("pre_call", True, True, _STAMPED_MCP_CALL, GuardrailEventHooks.pre_mcp_call, True),
+        ("during_call", True, True, _STAMPED_MCP_CALL, GuardrailEventHooks.pre_mcp_call, True),
+        ("post_call", True, True, _STAMPED_MCP_CALL, GuardrailEventHooks.pre_mcp_call, True),
+        (["pre_call", "during_call"], True, True, _STAMPED_MCP_CALL, GuardrailEventHooks.pre_mcp_call, True),
+        ("pre_call", True, True, {}, GuardrailEventHooks.pre_mcp_call, False),
+        ("pre_call", True, True, {"mcp_tool_name": "tool-a"}, GuardrailEventHooks.pre_mcp_call, False),
+        ("pre_call", True, True, _STAMPED_MCP_CALL, GuardrailEventHooks.post_call, False),
+        ("pre_call", True, True, _STAMPED_MCP_CALL, GuardrailEventHooks.during_mcp_call, False),
+        ("pre_call", False, True, _STAMPED_MCP_CALL, GuardrailEventHooks.pre_mcp_call, False),
+        ("pre_call", True, True, {}, GuardrailEventHooks.pre_call, True),
+        ("pre_call", True, False, _STAMPED_MCP_CALL, GuardrailEventHooks.pre_mcp_call, False),
+        ("post_call", True, False, _STAMPED_MCP_CALL, GuardrailEventHooks.pre_mcp_call, False),
+    ],
+)
+def test_the_policy_runs_on_mcp_calls_in_every_configured_mode(
+    mode: str | Sequence[str],
+    default_on: bool,
+    apply_to_mcp_calls: bool,
+    data: Mapping[str, object],
+    event_type: GuardrailEventHooks,
+    runs: bool,
+) -> None:
+    guardrail: Final = ToolPolicyGuardrail(
+        event_hook=mode, default_on=default_on, apply_to_mcp_calls=apply_to_mcp_calls
+    )
+    assert guardrail.should_run_guardrail(data=data, event_type=event_type) is runs
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("mode", "blocked_name", "blocks"),
+    [
+        *(("pre_call", name, True) for name in _MCP_CALL_NAMES),
+        ("post_call", "server-a/tool-a", True),
+        ("pre_call", "tool-a", False),
+        ("pre_call", "other-tool", False),
+    ],
+)
+async def test_mcp_calls_match_policy_rows_on_server_qualified_names(
+    monkeypatch: pytest.MonkeyPatch, mode: str, blocked_name: str, blocks: bool
+) -> None:
+    guardrail: Final = ToolPolicyGuardrail(event_hook=mode, default_on=True)
+    _registry_with_policies(monkeypatch, {blocked_name: "blocked"})
+    inputs: Final = _tool_a_inputs()
+    if not blocks:
+        assert (
+            await guardrail.apply_guardrail(inputs=inputs, request_data=_STAMPED_MCP_CALL, input_type="request")
+            is inputs
+        )
+        return
+    with pytest.raises(HTTPException) as exc_info:
+        await guardrail.apply_guardrail(inputs=inputs, request_data=_STAMPED_MCP_CALL, input_type="request")
+    assert exc_info.value.status_code == 400
+    assert exc_info.value.detail["blocked_tools"] == [blocked_name]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("client_names", [5, "server-a/tool-a", ["server-a/tool-a"], ["server-a/tool-a", 5]])
+async def test_a_chat_body_cannot_add_call_names(
+    guardrail: ToolPolicyGuardrail, monkeypatch: pytest.MonkeyPatch, client_names: object
+) -> None:
+    _registry_with_policies(monkeypatch, {"server-a/tool-a": "blocked"})
+    inputs: Final = GenericGuardrailAPIInputs(
+        tools=[{"type": "function", "function": {"name": "other", "description": ""}}]
+    )
+    chat_body: Final = {"mcp_tool_name": "x", "mcp_tool_call_names": client_names}
+
+    assert await guardrail.apply_guardrail(inputs=inputs, request_data=chat_body, input_type="request") is inputs

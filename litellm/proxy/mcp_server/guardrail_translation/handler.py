@@ -177,9 +177,10 @@ class MCPGuardrailTranslationHandler(BaseTranslation):
                 strict=fn.get("strict", False) or False,  # Default to False if None
             ),
         }
-        description_texts: Final = (str(mcp_tool_description),) if mcp_tool_description else ()
-        schema_leaves: Final = _schema_description_leaves(mcp_input_schema)
-        argument_leaves: Final = json_string_leaves(mcp_arguments)
+        reads_text: Final = guardrail_to_apply.reads_request_text
+        description_texts: Final = (str(mcp_tool_description),) if mcp_tool_description and reads_text else ()
+        schema_leaves: Final = _schema_description_leaves(mcp_input_schema) if reads_text else ()
+        argument_leaves: Final = json_string_leaves(mcp_arguments) if reads_text else ()
         if argument_leaves is None:
             raise _too_deeply_nested()
         scanned_texts: Final = (
