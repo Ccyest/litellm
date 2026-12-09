@@ -3784,8 +3784,8 @@ class MCPRequestHandler:
             user_id=user_id,
             agent_id=agent_id,
             access_group_ids=list(access_group_ids),
-            requires_fresh_policy=True,
         )
+        carrier.requires_fresh_policy = True
         try:
             access: Final = await MCPRequestHandler.get_mcp_server_access(
                 carrier, require_readable_team_policy=True, require_readable_org_policy=True
@@ -3794,29 +3794,34 @@ class MCPRequestHandler:
             return frozenset()
         if access.scope == "unresolved":
             return frozenset()
+        scoped_servers: Final[frozenset[str]]
         if agent_access_group_ids:
             if bool(permission.mcp_toolsets) and not access.server_ids:
-                return frozenset()
-            agent_carrier: Final = UserAPIKeyAuth(
-                access_group_ids=list(agent_access_group_ids),
-                requires_fresh_policy=True,
-            )
-            agent_group_ceiling: Final = frozenset(
-                await MCPRequestHandler._get_key_access_group_mcp_server_extras(agent_carrier)
-            )
-            if access.scope == "scoped":
-                return frozenset(access.server_ids) & agent_group_ceiling
-            return agent_group_ceiling
+                scoped_servers = frozenset()
+            else:
+                agent_carrier: Final = UserAPIKeyAuth(access_group_ids=list(agent_access_group_ids))
+                agent_carrier.requires_fresh_policy = True
+                agent_group_ceiling: Final = frozenset(
+                    await MCPRequestHandler._get_key_access_group_mcp_server_extras(agent_carrier)
+                )
+                scoped_servers = (
+                    frozenset(access.server_ids) & agent_group_ceiling
+                    if access.scope == "scoped"
+                    else agent_group_ceiling
+                )
+        else:
+            scoped_servers = frozenset(access.server_ids)
         settings: Final = as_str_mapping(getattr(proxy_server, "general_settings", None))
         respects_scope: Final = (
             bool(settings.get("mcp_allow_all_keys_respects_mcp_scope", False)) if settings is not None else False
         )
+        is_scoped: Final = access.scope == "scoped" or bool(agent_access_group_ids)
         open_servers: Final[frozenset[str]] = (
             frozenset()
-            if respects_scope and access.scope == "scoped"
+            if respects_scope and is_scoped
             else frozenset(global_mcp_server_manager.get_allow_all_keys_server_ids())
         )
-        return frozenset(access.server_ids) | open_servers
+        return scoped_servers | open_servers
 
     @staticmethod
     async def _get_key_access_group_mcp_server_extras(

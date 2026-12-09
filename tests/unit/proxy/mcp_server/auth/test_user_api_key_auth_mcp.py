@@ -13496,7 +13496,7 @@ async def test_grant_reach_intersects_agent_access_groups(
     from litellm.proxy import proxy_server
     from litellm.types.access_group import AccessGroupResponse
 
-    rust_auth_stores.access_group.reader["ag-1"] = AccessGroupResponse.model_construct(
+    rust_auth_stores.access_group.writer["ag-1"] = AccessGroupResponse.model_construct(
         access_group_id="ag-1",
         access_group_name="ag-1",
         access_mcp_server_ids=["tickets"],
@@ -13589,3 +13589,71 @@ async def test_grant_reach_limits_unscoped_key_to_open_servers(
     scoped_empty: Final = LiteLLM_ObjectPermissionTable(object_permission_id="op-empty", mcp_servers=[])
     monkeypatch.setitem(general_settings, "mcp_allow_all_keys_respects_mcp_scope", True)
     assert await MCPRequestHandler.grant_reach(scoped_empty, {"tickets", "open-srv"}) == frozenset()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("respects_scope", "expected"),
+    [
+        pytest.param(False, frozenset({"tickets", "open-srv"}), id="includes-open-server"),
+        pytest.param(True, frozenset({"tickets"}), id="excludes-open-server-when-scoped"),
+    ],
+)
+async def test_grant_reach_includes_permitted_open_servers_for_agents_with_access_groups(
+    monkeypatch: pytest.MonkeyPatch,
+    rust_auth_stores: RustAuthStores,
+    respects_scope: bool,
+    expected: frozenset[str],
+) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy.mcp_server.mcp_server_manager import global_mcp_server_manager
+    from litellm.proxy.proxy_server import general_settings
+    from litellm.types.access_group import AccessGroupResponse
+    from litellm.types.mcp import MCPTransport
+
+    rust_auth_stores.access_group.writer["ag-1"] = AccessGroupResponse.model_construct(
+        access_group_id="ag-1",
+        access_group_name="ag-1",
+        access_mcp_server_ids=["tickets"],
+    )
+    monkeypatch.setattr(proxy_server, "prisma_client", MagicMock())
+    open_server: Final = MCPServer(
+        server_id="open-srv",
+        name="open-srv",
+        url="https://open.example/mcp",
+        transport=MCPTransport.http,
+        allow_all_keys=True,
+    )
+    monkeypatch.setitem(global_mcp_server_manager.registry, "open-srv", open_server)
+    monkeypatch.setitem(general_settings, "mcp_allow_all_keys_respects_mcp_scope", respects_scope)
+    perm: Final = LiteLLM_ObjectPermissionTable(object_permission_id="op-agent", mcp_servers=["tickets"])
+    reach: Final = await MCPRequestHandler.grant_reach(perm, {"tickets", "open-srv"}, agent_access_group_ids=("ag-1",))
+    assert reach == expected
+
+
+@pytest.mark.asyncio
+async def test_grant_reach_sets_requires_fresh_policy_after_construction(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    observed_fresh: Final[list[bool]] = []
+    real_get_access: Final = MCPRequestHandler.get_mcp_server_access
+
+    async def _capture(
+        user_api_key_auth: UserAPIKeyAuth | None,
+        *,
+        keyless_source: bool = False,
+        require_readable_team_policy: bool = False,
+        require_readable_org_policy: bool = False,
+    ) -> object:
+        observed_fresh.append(bool(user_api_key_auth and user_api_key_auth.requires_fresh_policy))
+        return await real_get_access(
+            user_api_key_auth,
+            keyless_source=keyless_source,
+            require_readable_team_policy=require_readable_team_policy,
+            require_readable_org_policy=require_readable_org_policy,
+        )
+
+    monkeypatch.setattr(MCPRequestHandler, "get_mcp_server_access", staticmethod(_capture))
+    perm: Final = LiteLLM_ObjectPermissionTable(object_permission_id="op-fresh", mcp_servers=["tickets"])
+    await MCPRequestHandler.grant_reach(perm, {"tickets"})
+    assert observed_fresh == [True]
