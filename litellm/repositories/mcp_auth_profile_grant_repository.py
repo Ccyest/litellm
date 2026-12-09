@@ -297,7 +297,6 @@ def _readable(raw: JsonValue) -> Mapping[str, str] | StoredProfileGrantError:
 async def stored_grants(
     database: RawQueries, object_permission_ids: Iterable[str | None]
 ) -> Mapping[str, Mapping[str, str] | StoredProfileGrantError]:
-    """Return non-empty stored grants by permission id; malformed JSON returns StoredProfileGrantError.UNREADABLE."""
     wanted: Final = sorted({permission_id for permission_id in object_permission_ids if permission_id})
     if not wanted:
         return MappingProxyType({})
