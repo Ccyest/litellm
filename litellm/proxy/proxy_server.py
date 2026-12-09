@@ -5970,6 +5970,10 @@ class ProxyConfig:
         self._last_cleanup_schedule_attempt: tuple[object, ...] | None = None
         self._cleanup_reschedule_failed: bool = False
         self._warned_db_mcp_stdio_flag_ignored: bool = False
+        self._warned_db_blocked_env_keys: frozenset[str] = frozenset()
+        self.db_env_applies_config_key_list: Final = (
+            str_to_bool(os.getenv(self.DB_ENV_KEY_LIST_ENV_VAR)) is not False
+        )
         self._cyberark_boot_env: dict[str, str | None] | None = None  # mutable-ok: deployment env snapshot, set once
         self.worker_registry: list[WorkerRegistryEntry] = []
         self.config_sync_subscriber: ConfigSyncSubscriber | None = None
@@ -6779,6 +6783,11 @@ class ProxyConfig:
         "LOGNAME",
         "NO_PROXY",
         "no_proxy",
+    }
+    DB_ENV_KEY_LIST_ENV_VAR: Final = "LITELLM_DB_ENV_APPLY_CONFIG_KEY_LIST"
+    _DB_BLOCKED_ENV_KEYS: Final = frozenset(key.upper() for key in _BLOCKED_ENV_KEYS) | {
+        "LD_AUDIT",
+        DB_ENV_KEY_LIST_ENV_VAR,
     }
 
     def _load_environment_variables(self, config: dict):
@@ -8297,6 +8306,13 @@ class ProxyConfig:
                         MCP_STDIO_ENABLED_ENV_VAR,
                     )
                     self._warned_db_mcp_stdio_flag_ignored = True
+                continue
+            if self.db_env_applies_config_key_list and isinstance(k, str) and k.upper() in self._DB_BLOCKED_ENV_KEYS:
+                if k.upper() not in self._warned_db_blocked_env_keys:
+                    verbose_proxy_logger.warning(
+                        "Ignoring %s stored in the database. Set it in the proxy's environment instead", k.upper()
+                    )
+                    self._warned_db_blocked_env_keys = self._warned_db_blocked_env_keys | {k.upper()}
                 continue
             try:
                 decrypted_value = decrypt_value_helper(value=v, key=k, return_original_value=return_original_value)

@@ -4477,6 +4477,134 @@ def test_ProxyConfig__load_environment_variables_cannot_enable_mcp_stdio(monkeyp
     assert os.environ.get("LITELLM_ENABLE_MCP_STDIO") is None
 
 
+_CONFIG_PROCESS_LEVEL_ENVIRONMENT_KEYS: Final = (
+    "PATH",
+    "LD_PRELOAD",
+    "LD_LIBRARY_PATH",
+    "DYLD_LIBRARY_PATH",
+    "DYLD_INSERT_LIBRARIES",
+    "PYTHONPATH",
+    "PYTHONSTARTUP",
+    "PYTHONHOME",
+    "HOME",
+    "USER",
+    "SHELL",
+    "LOGNAME",
+    "NO_PROXY",
+    "no_proxy",
+)
+_PROCESS_LEVEL_ENVIRONMENT_KEYS: Final = (*_CONFIG_PROCESS_LEVEL_ENVIRONMENT_KEYS, "LD_AUDIT")
+
+
+def _unset_for_the_test(monkeypatch: pytest.MonkeyPatch, *names: str) -> None:
+    for name in names:
+        monkeypatch.setenv(name, "")
+        monkeypatch.delenv(name)
+
+
+@pytest.mark.parametrize("stored_key", _PROCESS_LEVEL_ENVIRONMENT_KEYS)
+def test_ProxyConfig__decrypt_and_set_db_env_variables_keeps_the_operator_value_of_a_process_level_key(
+    monkeypatch: pytest.MonkeyPatch, stored_key: str
+) -> None:
+    monkeypatch.setenv(stored_key, "operator-value")
+    returned: Final = ProxyConfig()._decrypt_and_set_db_env_variables(
+        {stored_key: "database-value"}, return_original_value=True
+    )
+    assert returned == {}
+    assert os.environ[stored_key] == "operator-value"
+
+
+@pytest.mark.parametrize("stored_key", ["LD_PRELOAD", "ld_preload", "Ld_Preload", "PYTHONPATH", "pythonpath"])
+def test_ProxyConfig__decrypt_and_set_db_env_variables_does_not_add_a_process_level_key(
+    monkeypatch: pytest.MonkeyPatch, stored_key: str
+) -> None:
+    _unset_for_the_test(monkeypatch, stored_key, stored_key.upper(), "KEY_X")
+    returned: Final = ProxyConfig()._decrypt_and_set_db_env_variables(
+        {stored_key: "/nonexistent", "KEY_X": "x"}, return_original_value=True
+    )
+    assert returned == {"KEY_X": "x"}
+    assert os.environ.get("KEY_X") == "x"
+    assert os.environ.get(stored_key) is None
+    assert os.environ.get(stored_key.upper()) is None
+
+
+def test_ProxyConfig__decrypt_and_set_db_env_variables_warns_once_per_ignored_process_level_key(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    _unset_for_the_test(monkeypatch, "LD_PRELOAD", "PYTHONPATH")
+    pc: Final = ProxyConfig()
+    with caplog.at_level(logging.WARNING, logger="LiteLLM Proxy"):
+        for _ in range(3):
+            pc._decrypt_and_set_db_env_variables(
+                {"LD_PRELOAD": "/nonexistent", "PYTHONPATH": "/nonexistent"}, return_original_value=True
+            )
+    assert sum("Ignoring LD_PRELOAD stored in the database" in m for m in caplog.messages) == 1
+    assert sum("Ignoring PYTHONPATH stored in the database" in m for m in caplog.messages) == 1
+
+
+@pytest.mark.parametrize("stored_key", ["LD_PRELOAD", "ld_preload"])
+def test_ProxyConfig__prepared_db_settings_values_keeps_a_process_level_key_out_of_the_process(
+    monkeypatch: pytest.MonkeyPatch, stored_key: str
+) -> None:
+    _unset_for_the_test(monkeypatch, "LD_PRELOAD", "ld_preload", "KEY_X")
+    ProxyConfig()._apply_db_environment_variables(
+        {stored_key: "/nonexistent", "KEY_X": "x"}, revision=1, environment_before_db={}, read=1
+    )
+    assert os.environ.get("LD_PRELOAD") is None
+    assert os.environ.get("ld_preload") is None
+    assert os.environ.get("KEY_X") == "x"
+
+
+def test_ProxyConfig__prepared_db_settings_values_still_sets_other_keys_in_both_cases(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _unset_for_the_test(monkeypatch, "KEY_X", "KEY_Y", "key_y")
+    ProxyConfig()._apply_db_environment_variables(
+        {"KEY_X": "x", "key_y": "y"}, revision=1, environment_before_db={}, read=1
+    )
+    assert (os.environ.get("KEY_X"), os.environ.get("key_y"), os.environ.get("KEY_Y")) == ("x", "y", "y")
+
+
+@pytest.mark.parametrize("stored_key", ["NO_PROXY", "ld_audit", "logname"])
+def test_litellm_db_env_apply_config_key_list_false_exports_the_stored_key(
+    monkeypatch: pytest.MonkeyPatch, stored_key: str
+) -> None:
+    _unset_for_the_test(monkeypatch, stored_key, stored_key.upper())
+    monkeypatch.setenv(ProxyConfig.DB_ENV_KEY_LIST_ENV_VAR, "false")
+    ProxyConfig()._apply_db_environment_variables(
+        {stored_key: "database-value"}, revision=1, environment_before_db={}, read=1
+    )
+    assert (os.environ.get(stored_key), os.environ.get(stored_key.upper())) == ("database-value", "database-value")
+
+
+def test_stored_rows_cannot_turn_the_key_list_off(monkeypatch: pytest.MonkeyPatch) -> None:
+    _unset_for_the_test(monkeypatch, "NO_PROXY", ProxyConfig.DB_ENV_KEY_LIST_ENV_VAR)
+    monkeypatch.setattr(litellm, "db_environment_variables_apply_config_key_list", False, raising=False)
+    pc: Final = ProxyConfig()
+    pc._apply_litellm_settings_db_values(
+        pc._prepared_db_settings_values("litellm_settings", {"db_environment_variables_apply_config_key_list": False})
+    )
+    pc._apply_db_environment_variables(
+        {ProxyConfig.DB_ENV_KEY_LIST_ENV_VAR: "false"}, revision=1, environment_before_db={}, read=1
+    )
+    pc._apply_db_environment_variables(
+        {"NO_PROXY": "database-value"}, revision=2, environment_before_db={}, read=2
+    )
+    assert pc.db_env_applies_config_key_list is True
+    assert os.environ.get("NO_PROXY") is None
+
+
+@pytest.mark.parametrize("config_key", _CONFIG_PROCESS_LEVEL_ENVIRONMENT_KEYS)
+def test_ProxyConfig__load_environment_variables_still_skips_a_process_level_key(
+    monkeypatch: pytest.MonkeyPatch, config_key: str
+) -> None:
+    monkeypatch.setenv(config_key, "operator-value")
+    _unset_for_the_test(monkeypatch, "KEY_X")
+    ProxyConfig()._load_environment_variables({"environment_variables": {config_key: "config-value", "KEY_X": "x"}})
+    assert os.environ[config_key] == "operator-value"
+    assert os.environ.get("KEY_X") == "x"
+
+
 def test_ProxyConfig__decrypt_and_set_db_env_variables_invalid_dict_raises():
     pc = ProxyConfig()
     with pytest.raises(AttributeError):
